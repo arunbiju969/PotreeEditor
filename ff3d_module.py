@@ -86,6 +86,10 @@ FF3D_PYTHON = _interpreter()
 
 _RUNNER = '''
 import os, sys, json
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 import numpy as np
 from ff3d_api import ForestFormer3D
 
@@ -117,6 +121,40 @@ def model_for(req):
     return _model
 
 
+def _las_to_laz(las_path, chunk_size=2_000_000):
+    if not las_path or not os.path.isfile(las_path) or las_path.lower().endswith(".laz"):
+        return las_path
+    import laspy
+    laz_path = os.path.splitext(las_path)[0] + ".laz"
+    tmp_laz = laz_path + ".tmp.laz"
+    print(f"[LAZ] Compressing {os.path.basename(las_path)} -> {os.path.basename(laz_path)}...", flush=True)
+    try:
+        with laspy.open(las_path) as reader:
+            expected_count = reader.header.point_count
+            out_hdr = reader.header.copy()
+            out_hdr.point_count = 0
+            with laspy.open(tmp_laz, mode="w", header=out_hdr) as writer:
+                for chunk in reader.chunk_iterator(chunk_size):
+                    writer.write_points(chunk)
+        with laspy.open(tmp_laz) as check:
+            written_count = check.header.point_count
+        if written_count != expected_count:
+            raise RuntimeError(
+                f"LAZ compression point count mismatch ({written_count} != {expected_count})"
+            )
+        os.replace(tmp_laz, laz_path)
+        os.remove(las_path)
+        print(f"[LAZ] Saved compressed output: {laz_path}", flush=True)
+        return laz_path
+    except Exception:
+        try:
+            if os.path.exists(tmp_laz):
+                os.remove(tmp_laz)
+        except OSError:
+            pass
+        raise
+
+
 print("##FF3D## " + json.dumps({"ready": True}), flush=True)
 for line in sys.stdin:
     line = line.strip()
@@ -127,8 +165,9 @@ for line in sys.stdin:
         mode = req.get("mode", "points")
         if mode == "points":
             ff = model_for(req)
-            d = np.load(req["in"])
-            sem, inst, scores = ff.predict_points(d["xyz"])
+            with np.load(req["in"]) as d:
+                xyz = d["xyz"]
+            sem, inst, scores = ff.predict_points(xyz)
             np.savez(req["out"], sem=sem.astype(np.int16), inst=inst.astype(np.int32),
                      scores=scores.astype(np.float32))
             out = {"ok": True, "n_trees": int(len(np.unique(inst[inst >= 0])))}
@@ -138,13 +177,14 @@ for line in sys.stdin:
                 req["in"], req["out_dir"],
                 tile_size=float(req.get("tile_size", 70.0)),
                 overlap=float(req.get("overlap", 10.0)))
+            las_out = _las_to_laz(las_out)
             out = {"ok": True, "out_las": las_out}
         else:  # single: one cylinder pass over the whole file
             ff = model_for(req)
             roi = req.get("roi")
             res = ff.predict(req["in"], roi=tuple(roi) if roi else None)
             stem = os.path.splitext(os.path.basename(req["in"]))[0]
-            las_out = os.path.join(req["out_dir"], stem + "_ff3d_segmented.las")
+            las_out = os.path.join(req["out_dir"], stem + "_ff3d_segmented.laz")
             ForestFormer3D.save_las(req["in"], res, las_out)
             out = {"ok": True, "out_las": las_out, "n_trees": int(res.n_trees)}
     except Exception as e:
@@ -192,6 +232,50 @@ def _read_tagged(stdout, on_line=None, proc=None):
         + (f" — last line: {last[:150]}" if last else ""), exit_code=code)
 
 
+def compress_las_to_laz(las_path: str, *, delete_source: bool = True,
+                        chunk_size: int = 2_000_000, on_output=None) -> str:
+    """Stream an uncompressed .las file into a verified .laz file."""
+    if not las_path or not os.path.isfile(las_path) or las_path.lower().endswith(".laz"):
+        return las_path
+
+    import laspy
+
+    laz_path = os.path.splitext(las_path)[0] + ".laz"
+    tmp_laz = laz_path + ".tmp.laz"
+    if on_output:
+        on_output(f"[LAZ] Compressing {os.path.basename(las_path)} -> {os.path.basename(laz_path)}...")
+
+    try:
+        with laspy.open(las_path) as reader:
+            expected_count = reader.header.point_count
+            out_hdr = reader.header.copy()
+            out_hdr.point_count = 0
+            with laspy.open(tmp_laz, mode="w", header=out_hdr) as writer:
+                for chunk in reader.chunk_iterator(chunk_size):
+                    writer.write_points(chunk)
+
+        with laspy.open(tmp_laz) as check:
+            written_count = check.header.point_count
+        if written_count != expected_count:
+            raise RuntimeError(
+                f"LAZ compression point count mismatch ({written_count} != {expected_count})"
+            )
+
+        os.replace(tmp_laz, laz_path)
+        if delete_source:
+            os.remove(las_path)
+        if on_output:
+            on_output(f"[LAZ] Compressed {os.path.basename(las_path)} -> {os.path.basename(laz_path)}")
+        return laz_path
+    except Exception:
+        try:
+            if os.path.exists(tmp_laz):
+                os.remove(tmp_laz)
+        except OSError:
+            pass
+        raise
+
+
 class ForestFormer3DModule:
     """Persistent ForestFormer3D worker; predict(xyz) blocks ~2-10 s."""
 
@@ -219,11 +303,12 @@ class ForestFormer3DModule:
             raise RuntimeError(
                 f"{FF3D_REPO} has no ff3d_api.py — the submodule is at a revision "
                 "predating the Python API; run: git submodule update --remote vendor/ForestFormer3D")
-        env = dict(os.environ, PYTHONPATH=FF3D_REPO)
+        env = dict(os.environ, PYTHONPATH=FF3D_REPO, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
         self._proc = subprocess.Popen(
             [FF3D_PYTHON, self._runner],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True, env=env,
+            stderr=subprocess.STDOUT, text=True,
+            encoding="utf-8", errors="replace", env=env,
             cwd=FF3D_REPO)
         ready = _read_tagged(self._proc.stdout, proc=self._proc)   # blocks through model load (~6 s)
         if not ready.get("ready"):
@@ -241,10 +326,11 @@ class ForestFormer3DModule:
         res = _read_tagged(self._proc.stdout, on_output, proc=self._proc)
         if not res.get("ok"):
             raise RuntimeError(f"ForestFormer3D failed: {res}")
-        d = np.load(out_path)
+        with np.load(out_path) as d:
+            sem, inst, scores = d["sem"], d["inst"], d["scores"]
         os.remove(in_path)
         os.remove(out_path)
-        return d["sem"], d["inst"], d["scores"]
+        return sem, inst, scores
 
     def predict_file(self, in_las: str, out_dir: str, mode: str = "tract", *,
                      tile_size: float = 70.0, overlap: float = 10.0,
@@ -253,9 +339,9 @@ class ForestFormer3DModule:
         """Full-pipeline run over a LAS/LAZ file (blocks for minutes on a tract).
 
         mode="tract"  tiles the cloud, runs each tile, merges and seam-stitches
-                      -> <out_dir>/<stem>_entire_tract_stitched.las
+                      -> <out_dir>/<stem>_entire_tract_stitched.laz
         mode="single" one cylinder pass over the whole file
-                      -> <out_dir>/<stem>_ff3d_segmented.las
+                      -> <out_dir>/<stem>_ff3d_segmented.laz
 
         `model` optionally carries ForestFormer3D constructor overrides
         (config, checkpoint, device, radius, step_size, score_th); changing one
@@ -321,13 +407,20 @@ class ForestFormer3DModule:
             if model.get("score_th") is not None:
                 cmd.extend(["--score-th", str(float(model["score_th"]))])
 
-        env = dict(os.environ, PYTHONPATH=FF3D_REPO, PYTHONUNBUFFERED="1")
+        env = dict(
+            os.environ,
+            PYTHONPATH=FF3D_REPO,
+            PYTHONUNBUFFERED="1",
+            PYTHONIOENCODING="utf-8",
+            PYTHONUTF8="1",
+        )
         if on_output:
             on_output(f"Launching ForestFormer3D with {workers} parallel workers...")
 
         self._parallel_proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, env=env, cwd=FF3D_REPO, start_new_session=True
+            text=True, encoding="utf-8", errors="replace",
+            env=env, cwd=FF3D_REPO, start_new_session=True
         )
         for line in self._parallel_proc.stdout:
             line = line.strip()
@@ -349,7 +442,8 @@ class ForestFormer3DModule:
         ]
         self._parallel_proc = subprocess.Popen(
             cmd_fin, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, env=env, cwd=FF3D_REPO, start_new_session=True
+            text=True, encoding="utf-8", errors="replace",
+            env=env, cwd=FF3D_REPO, start_new_session=True
         )
         for line in self._parallel_proc.stdout:
             line = line.strip()
@@ -365,7 +459,8 @@ class ForestFormer3DModule:
         stitched = os.path.join(out_dir, f"{base}_entire_tract_stitched.las")
         merged = os.path.join(out_dir, f"{base}_entire_tract_segmented.las")
         final_las = stitched if os.path.isfile(stitched) else merged
-        return {"ok": True, "out_las": final_las}
+        final_laz = compress_las_to_laz(final_las, delete_source=True, on_output=on_output)
+        return {"ok": True, "out_las": final_laz}
 
     def stop(self):
         """Cleanly abort any active run (parallel or single-worker)."""
@@ -376,16 +471,27 @@ class ForestFormer3DModule:
         if getattr(self, "_parallel_proc", None) is not None:
             p = self._parallel_proc
             self._parallel_proc = None
-            try:
-                import signal
-                os.killpg(os.getpgid(p.pid), signal.SIGTERM)
-                p.wait(timeout=3)
-            except Exception:
+            if hasattr(os, "killpg"):
                 try:
                     import signal
-                    os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+                    os.killpg(os.getpgid(p.pid), signal.SIGTERM)
+                    p.wait(timeout=3)
                 except Exception:
-                    pass
+                    try:
+                        import signal
+                        os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+                    except Exception:
+                        pass
+            else:
+                try:
+                    p.terminate()
+                    p.wait(timeout=3)
+                except Exception:
+                    try:
+                        p.kill()
+                        p.wait(timeout=3)
+                    except Exception:
+                        pass
 
         proc, self._proc = self._proc, None
         if proc is None:

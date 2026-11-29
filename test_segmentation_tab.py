@@ -63,8 +63,8 @@ class StubModule:
             time.sleep(StubModule.delay)      # keep the worker in flight
         os.makedirs(out_dir, exist_ok=True)
         stem = os.path.splitext(os.path.basename(in_las))[0]
-        name = (f"{stem}_entire_tract_stitched.las" if mode == "tract"
-                else f"{stem}_ff3d_segmented.las")
+        name = (f"{stem}_entire_tract_stitched.laz" if mode == "tract"
+                else f"{stem}_ff3d_segmented.laz")
         out = os.path.join(out_dir, name)
         las = laspy.create(point_format=3, file_version="1.4")
         las.x = np.zeros(4); las.y = np.zeros(4); las.z = np.zeros(4)
@@ -205,7 +205,7 @@ class TestSegmentationTab(unittest.TestCase):
 
         self.assertTrue(self.win.btn_seg_load.isEnabled())
         out = self.win._seg_result
-        self.assertTrue(out.endswith("_entire_tract_stitched.las"))
+        self.assertTrue(out.endswith("_entire_tract_stitched.laz"))
         self.assertTrue(os.path.isfile(out))
         self.assertEqual(self.win.bar_seg_progress.value(), 100)
 
@@ -406,6 +406,117 @@ class TestEngineProcess(unittest.TestCase):
             self.assertIn("Tiled Tract", msg)          # the actionable hint
             self.assertIn("decoding 41k masks", msg)   # the last thing it printed
         finally:
+            ff3d_module.FF3D_REPO, ff3d_module.FF3D_PYTHON = real_repo, real_py
+
+    def test_utf8_tqdm_output_does_not_crash_on_windows(self):
+        """Child UTF-8 tqdm bars (byte 0x8f in U+258F) must not raise UnicodeDecodeError."""
+        tmp = tempfile.mkdtemp(prefix="ff3d_utf8_")
+        with open(os.path.join(tmp, "ff3d_api.py"), "w", encoding="utf-8") as f:
+            f.write(
+                "import numpy as np\n"
+                "class ForestFormer3D:\n"
+                "    def __init__(self, **kw):\n"
+                "        self.kw = kw\n"
+                "    def predict_points(self, xyz):\n"
+                "        print('Processing regions (PIPELINED):   0%|\\u258f         | 1/7519 [00:00<02:00]', flush=True)\n"
+                "        n = len(xyz)\n"
+                "        return (np.zeros(n, np.int16), np.arange(n, dtype=np.int32),\n"
+                "                np.zeros(n, np.float32))\n")
+        real_repo, real_py = ff3d_module.FF3D_REPO, ff3d_module.FF3D_PYTHON
+        ff3d_module.FF3D_REPO, ff3d_module.FF3D_PYTHON = tmp, sys.executable
+        mod = ff3d_module.ForestFormer3DModule()
+        try:
+            heard = []
+            sem, _, _ = mod.predict(np.zeros((4, 3), dtype=np.float32),
+                                    on_output=heard.append)
+            self.assertEqual(len(sem), 4)
+            self.assertTrue(any("\u258f" in line for line in heard))
+        finally:
+            mod.close()
+            ff3d_module.FF3D_REPO, ff3d_module.FF3D_PYTHON = real_repo, real_py
+
+    def test_compress_las_to_laz_preserves_extra_dims(self):
+        """compress_las_to_laz converts LAS 1.4 fmt 7 with extra dims and deletes source."""
+        tmp = tempfile.mkdtemp(prefix="ff3d_laz_")
+        las_path = os.path.join(tmp, "sample.las")
+        hdr = laspy.LasHeader(point_format=7, version="1.4")
+        hdr.scales = [0.001, 0.001, 0.001]
+        hdr.offsets = [10.0, 20.0, 0.0]
+        hdr.add_extra_dim(laspy.ExtraBytesParams(name="tree_id", type=np.int32))
+        hdr.add_extra_dim(laspy.ExtraBytesParams(name="tree_score", type=np.float32))
+        hdr.add_extra_dim(laspy.ExtraBytesParams(name="semantic_pred", type=np.int32))
+        las = laspy.LasData(hdr)
+        las.x = np.array([10.5, 11.5, 12.5, 13.5])
+        las.y = np.array([20.5, 21.5, 22.5, 23.5])
+        las.z = np.array([1.0, 2.0, 3.0, 4.0])
+        las.tree_id = np.array([0, 1, 1, -1], dtype=np.int32)
+        las.tree_score = np.array([0.0, 0.9, 0.8, 0.0], dtype=np.float32)
+        las.semantic_pred = np.array([0, 1, 1, 0], dtype=np.int32)
+        las.write(las_path)
+
+        logs = []
+        laz_path = ff3d_module.compress_las_to_laz(
+            las_path, delete_source=True, chunk_size=2, on_output=logs.append
+        )
+        self.assertTrue(laz_path.endswith(".laz"))
+        self.assertTrue(os.path.isfile(laz_path))
+        self.assertFalse(os.path.exists(las_path))
+        self.assertTrue(any("Compressed sample.las -> sample.laz" in s for s in logs))
+        with laspy.open(laz_path) as reader:
+            self.assertEqual(reader.header.point_count, 4)
+            self.assertEqual(reader.header.point_format.id, 7)
+            self.assertEqual(
+                [d.name for d in reader.header.point_format.extra_dimensions],
+                ["tree_id", "tree_score", "semantic_pred"],
+            )
+            pts = reader.read()
+            self.assertEqual(list(pts.tree_id), [0, 1, 1, -1])
+
+    def test_predict_file_single_writes_laz(self):
+        """mode='single' writes and returns a .laz path."""
+        tmp = tempfile.mkdtemp(prefix="ff3d_single_laz_")
+        in_las = os.path.join(tmp, "tract.las")
+        out_dir = os.path.join(tmp, "out")
+        las = laspy.create(point_format=3, file_version="1.4")
+        las.x = np.array([0.0, 1.0, 2.0])
+        las.y = np.array([0.0, 1.0, 2.0])
+        las.z = np.array([0.0, 1.0, 2.0])
+        las.write(in_las)
+
+        with open(os.path.join(tmp, "ff3d_api.py"), "w", encoding="utf-8") as f:
+            f.write(
+                "import os, laspy, numpy as np\n"
+                "class _Res:\n"
+                "    def __init__(self, n):\n"
+                "        self.n_trees = 1\n"
+                "        self._n = n\n"
+                "class ForestFormer3D:\n"
+                "    def __init__(self, **kw): pass\n"
+                "    def predict(self, path, roi=None):\n"
+                "        with laspy.open(path) as r:\n"
+                "            return _Res(r.header.point_count)\n"
+                "    @staticmethod\n"
+                "    def save_las(in_path, res, out_path):\n"
+                "        os.makedirs(os.path.dirname(out_path), exist_ok=True)\n"
+                "        out = laspy.create(point_format=3, file_version='1.4')\n"
+                "        out.x = np.arange(res._n, dtype=float)\n"
+                "        out.y = np.zeros(res._n, dtype=float)\n"
+                "        out.z = np.zeros(res._n, dtype=float)\n"
+                "        out.write(out_path)\n"
+                "        return out_path\n"
+            )
+        real_repo, real_py = ff3d_module.FF3D_REPO, ff3d_module.FF3D_PYTHON
+        ff3d_module.FF3D_REPO, ff3d_module.FF3D_PYTHON = tmp, sys.executable
+        mod = ff3d_module.ForestFormer3DModule()
+        try:
+            res = mod.predict_file(in_las, out_dir, mode="single")
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["out_las"].endswith("_ff3d_segmented.laz"))
+            self.assertTrue(os.path.isfile(res["out_las"]))
+            with laspy.open(res["out_las"]) as reader:
+                self.assertEqual(reader.header.point_count, 3)
+        finally:
+            mod.close()
             ff3d_module.FF3D_REPO, ff3d_module.FF3D_PYTHON = real_repo, real_py
 
 
