@@ -31,6 +31,17 @@ def _synchronized(method):
 class PointCloudManager:
     def __init__(self):
         self._lock = threading.RLock()
+        # Which master the in-flight background index scan belongs to, and the
+        # thread itself. load_las_header runs twice per open (workspace bind,
+        # then the viewport load), so without this the stream is scanned twice.
+        self._indexing_path: Optional[str] = None
+        self._indexing_thread: Optional[threading.Thread] = None
+        # The file whose index chain (chunk scan -> tree scan) is running right
+        # now; cleared when the chain finishes. Distinct from _indexing_thread,
+        # which also points at an already-finished chunk scan while its tree
+        # scan is still chained. _indexing_path alone cannot answer "is a scan
+        # for THIS file in flight", because load_las_header sets it earlier.
+        self._indexing_active_path: Optional[str] = None
         self.las_path: Optional[str] = None
         self.workspace = None      # workspace.Workspace of the open master (set by MainWindow)
         self.header_info: Optional[Dict[str, Any]] = None
@@ -189,7 +200,27 @@ class PointCloudManager:
             else:
                 self._tree_index = None
 
-            # Check if sidecars are already ready or if background indexing is required
+            # Check if sidecars are already ready or if background indexing is required.
+            # The same master is loaded twice on open (once to bind the workspace,
+            # again when the viewport URL loads), and the converted-folder path
+            # re-binds the master a third time. Each re-load must reuse the
+            # background scan already in flight for this file instead of
+            # starting a second one; only a path change cancels/retires it.
+            same_file = self._indexing_active_path == os.path.abspath(path)
+            if self._chunk_index is None and same_file:
+                print("[PointCloudManager] Reusing the background index scan already running for this file.")
+                # Keep the pill/status truthful for this second load: the scan is
+                # still running, it just was not restarted.
+                self._notify_indexing(
+                    "started",
+                    stage=self._indexing_stage or "chunks",
+                    file=os.path.basename(path),
+                    total_points=total_points,
+                    reused=True,
+                    msg="Background indexing already in progress for this file — reusing the running scan.",
+                )
+                return info
+
             if self._chunk_index is not None and (not has_itc or self._tree_index is not None):
                 self._is_indexing = False
                 self._indexing_stage = "ready"
@@ -210,7 +241,11 @@ class PointCloudManager:
                     total_points=total_points,
                     msg="Automatic Background Indexing: Scanning spatial chunks (streaming fallback active)..."
                 )
-                threading.Thread(target=self._build_chunk_index_in_background, args=(path,), daemon=True).start()
+                self._indexing_path = os.path.abspath(path)
+                self._indexing_active_path = self._indexing_path
+                self._indexing_thread = threading.Thread(
+                    target=self._build_chunk_index_in_background, args=(path,), daemon=True)
+                self._indexing_thread.start()
             elif has_itc and self._tree_index is None:
                 self._is_indexing = True
                 self._indexing_stage = "trees"
@@ -221,7 +256,11 @@ class PointCloudManager:
                     chunks=len(self._chunk_index),
                     msg=f"Automatic Background Indexing: Indexing tree IDs across {len(self._chunk_index)} chunks..."
                 )
-                threading.Thread(target=self._build_tree_index_in_background, args=(path,), daemon=True).start()
+                self._indexing_path = os.path.abspath(path)
+                self._indexing_active_path = self._indexing_path
+                self._indexing_thread = threading.Thread(
+                    target=self._build_tree_index_in_background, args=(path,), daemon=True)
+                self._indexing_thread.start()
 
             print(f"[PointCloudManager] Header read complete: {total_points:,} points. Has ITC: {has_itc}.")
             return info
@@ -293,6 +332,8 @@ class PointCloudManager:
                     print(f"[PointCloudManager] Error saving chunk index: {e}")
 
                 if itc_name:
+                    # Same file stays "active": the chain continues as the
+                    # tree-ID scan, which releases the claim when it ends.
                     self._build_tree_index_in_background(path)
                 else:
                     self._is_indexing = False
@@ -309,9 +350,26 @@ class PointCloudManager:
             self._indexing_stage = "error"
             self._notify_indexing("error", stage="error", error=str(e), msg=f"Background indexing warning: {e}")
             print(f"[PointCloudManager] Background chunk index building exception: {e}")
+        finally:
+            # A chain that ended without handing over to the tree scan still has
+            # to release the claim, or a later re-open would think it is running
+            # and skip its own scan forever.
+            if self._indexing_stage != "trees":
+                self._release_index_claim(path)
+
+    def _release_index_claim(self, path: str):
+        """End of an index chain: stop advertising this file as being scanned."""
+        if self._indexing_active_path == os.path.abspath(path):
+            self._indexing_active_path = None
 
     def _build_tree_index_in_background(self, path: str):
         """Scans chunks in the background to build an exact tree_id -> chunk_idx index file."""
+        try:
+            self._scan_tree_ids_into_index(path)
+        finally:
+            self._release_index_claim(path)
+
+    def _scan_tree_ids_into_index(self, path: str):
         try:
             if not self._chunk_index:
                 return

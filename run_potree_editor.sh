@@ -14,21 +14,54 @@ if [ ! -f potree/build/potree/potree.js ]; then
     exit 1
 fi
 
-# PRIME offload: force the discrete NVIDIA GPU (RTX 5090) instead of the Intel iGPU.
-export __NV_PRIME_RENDER_OFFLOAD=1
-export __GLX_VENDOR_LIBRARY_NAME=nvidia
-export DRI_PRIME=1
 export MPLCONFIGDIR="${MPLCONFIGDIR:-$PWD/.mplcache}"
 
-# QtWebEngine flicker workaround (Wayland): Qt 6's native Wayland backend
-# composites QWebEngineView through a separate sub-surface whose damage
-# commits race with the Qt frame, flickering the 3D viewport (QTBUG-111836).
-# Run on XWayland instead — the view is embedded via X11 reparenting there,
-# no surface race, and NVIDIA PRIME GLX offload is fully native on X11.
-# Side effect: the "GBM is not supported... Fallback to Vulkan" Chromium line
-# also disappears (ozone-x11 does not use GBM). Delete this line to go back
-# to native Wayland.
-export QT_QPA_PLATFORM=xcb
+# PRIME offload: prefer the discrete NVIDIA GPU (RTX 5090) over the Intel iGPU.
+# DRI_PRIME only switches Mesa's DRI render node, and Mesa has no proprietary
+# NVIDIA driver, so on this dual-GPU box it is what produces the harmless
+# "MESA-EGL: warning: pci id for fd ...: 10de:2c18, driver (null)" lines.
+# NVIDIA GLX offload only exists on an X11 server, so __GLX_* is a no-op under
+# native Wayland, and EGL vendor-pinning (__EGL_VENDOR_LIBRARY_FILENAMES) is
+# deliberately NOT set: nvidia's 10_nvidia.json needs GBM, which a Wayland
+# session here does not provide, and pinning it kills Qt's EGL entirely.
+# If NVIDIA GLX is unusable (e.g. user libs newer than the loaded kernel
+# module, the "BadValue"/SIGABRT case), starting on Wayland means Qt still gets
+# a working GL context (Mesa/Intel, Vulkan via the nvidia ICD) and the app runs.
+_NVIDIA_OFFLOAD=0
+for _dev in /dev/dri/renderD*; do
+    [ -e "$_dev" ] || continue
+    if [ "$(cat "/sys/class/drm/$(basename "$_dev")/device/uevent" 2>/dev/null | sed -n 's/^DRIVER=//p')" = "nvidia" ]; then
+        _NVIDIA_OFFLOAD=1
+        break
+    fi
+done
+if [ "$_NVIDIA_OFFLOAD" -eq 1 ]; then
+    export __NV_PRIME_RENDER_OFFLOAD=1
+    export __GLX_VENDOR_LIBRARY_NAME=nvidia   # only effective on an X11 (GLX) server
+fi
+export DRI_PRIME=1
+
+# Qt platform selection. The old unconditional `QT_QPA_PLATFORM=xcb` (a
+# QTBUG-111836 flicker workaround) crashes the app on any machine whose
+# NVIDIA GLX cannot initialise — e.g. a driver update that bumped the user
+# libraries but not the already-loaded kernel module: glxinfo reports
+# "BadValue" and Qt fails with "GLDisplayEGL::Initialize failed" + SIGABRT.
+# So: start on native Wayland (EGL, no GBM/Vulkan fallback), and fall back to
+# XWayland only if there is no compositor. Override with QT_QPA_PLATFORM.
+if [ -z "${QT_QPA_PLATFORM:-}" ]; then
+    if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        export QT_QPA_PLATFORM=wayland
+    else
+        export QT_QPA_PLATFORM=xcb
+    fi
+fi
+
+# QtWebEngine resolves the platform plugin from inside QtWebEngineProcess and
+# does not always see PyQt6's private plugin directory first; put it up front.
+_pyqt_qt6="$(.venv/bin/python -c 'import PyQt6, os; print(os.path.join(os.path.dirname(PyQt6.__file__), "Qt6"))' 2>/dev/null || true)"
+if [ -n "$_pyqt_qt6" ] && [ -d "$_pyqt_qt6/plugins/platforms" ]; then
+    export QT_PLUGIN_PATH="${_pyqt_qt6}/plugins${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}"
+fi
 
 # Native file dialogs (Linux). PyQt6 bundles its own Qt and only searches its
 # private plugin dir, which ships GTK/portal themes but NOT KDEPlasmaPlatformTheme6.so.

@@ -119,9 +119,12 @@ class SegmentationWorker(QThread):
 
     def __init__(self, module, in_las: str, out_dir: str, mode: str,
                  tile_size: float, overlap: float, roi=None, model: dict = None,
-                 workers: int = 1):
+                 workers: int = 1, look_ahead: int = 1):
         super().__init__()
         self.module = module
+        # How many future tiles the engine builds before it needs them. 1 means
+        # it blocks on a tile's slices right before that tile's inference.
+        self.look_ahead = max(1, int(look_ahead or 1))
         self.in_las = in_las
         self.out_dir = out_dir
         self.mode = mode
@@ -1588,6 +1591,11 @@ class MainWindow(QMainWindow):
 
         if ev_type == "started":
             self.indexing_pill.setVisible(True)
+            if data.get("reused"):
+                # Second load of the same master: the scan is already running.
+                # Do not start the pill animation or log a second "started" line.
+                self._set_indexing_pill_tooltip(msg)
+                return
             if stage == "chunks":
                 self._update_indexing_pill_style("indexing", "⚡ Indexing Spatial Layout (0%)...", 0)
                 self.log_console("INDEX", "Automatic Background Indexing started: scanning spatial chunks (streaming fallback active)...", level="info")
@@ -6513,6 +6521,26 @@ class MainWindow(QMainWindow):
                          (", ".join(f"{k}={v}" for k, v in self._seg_advanced.items() if v)
                           or "engine defaults"), level="info")
 
+    def _seg_suggest_workers(self) -> None:
+        """Point out that one worker cannot use the whole device.
+
+        The engine only starts a tile when one of its ``workers`` is idle, so
+        with workers=1 the 4-5 minute tile assembly (slices, write, merge
+        bookkeeping) and the CPU side of the pipeline leave the GPU mostly
+        idle. This is a hint in the console, never a silent change: the worker
+        count is the user's decision and a second worker costs another ~4 GB
+        of VRAM.
+        """
+        w = int(self.spin_seg_workers.value())
+        if w > 1:
+            return
+        self.log_console(
+            "FF3D",
+            "Workers=1: tiles run strictly one after another, so tile assembly "
+            "and CPU post-processing pause the GPU. On a card with >=16 GB VRAM "
+            "raise Workers to 2 for roughly a 2x faster tract run.",
+            level="warn")
+
     def run_segmentation_action(self):
         """Run the full ForestFormer3D pipeline on the selected point cloud."""
         if getattr(self, "seg_worker", None) is not None and self.seg_worker.isRunning():
@@ -6548,11 +6576,25 @@ class MainWindow(QMainWindow):
         self._seg_region_frac = 0.0
         self._seg_pct_logged = 0
         self._seg_diag_n = 0
+        # Progress state for _seg_region_progress: cylinders per queued tile in
+        # queue order, plus the pace learned from finished tiles.
+        self._seg_tile_weights = []
+        self._seg_left_secs = None
+        self._seg_pre_tile = 0.0           # master streamed into tiles, 0..1
+        self._seg_regions_est_cur = 0      # cylinders the current tile announced
+        self._seg_secs_per_cylinder = None # measured pace of the last finished tile
+        self._seg_tile_start = None        # wall clock when the current tile began
+        self._seg_tree_offset = 0
+        self._seg_total_pts = 0
+        self._seg_tile_size = float(self.spin_seg_tile.value())
+        self._seg_overlap = float(self.spin_seg_overlap.value())
         workers = int(self.spin_seg_workers.value())
+        if mode == "tract":
+            self._seg_suggest_workers()
         self.seg_worker = SegmentationWorker(
             module, in_las, out_dir, mode,
             self.spin_seg_tile.value(), self.spin_seg_overlap.value(), roi, model,
-            workers=workers)
+            workers=workers, look_ahead=workers)
         self.seg_worker.progress.connect(self._on_seg_progress)
         self.seg_worker.log.connect(self._on_seg_output)
         self.seg_worker.finished.connect(self._on_seg_finished)
@@ -6608,11 +6650,32 @@ class MainWindow(QMainWindow):
         m = re.search(r"(\d+) active tiles", text)
         if m:
             self._seg_tiles_total = int(m.group(1))
-        m = re.match(r"\[(\d+)/(\d+)\] (?:Fast )?Processing Tile", text)
+        # Pre-tiler progress while the master is being sliced into raw tiles.
+        m = re.search(r"\[Pre-Tile\] Streamed ([\d,]+)/([\d,]+) pts", text)
+        if m:
+            total_pts = int(m.group(2).replace(",", ""))
+            self._seg_pre_tile = int(m.group(1).replace(",", "")) / max(1, total_pts)
+        m = re.search(r"Extracted \d+ active tiles in", text)
+        if m:
+            self._seg_pre_tile = 1.0
+
+        # Pre-tiler: the master is ~30% shared overlap between tiles, so tile
+        # queues total far more points than the master holds. Remember the
+        # master's point count to turn this into an honest lower bound.
+        m = re.search(r"Master point cloud has ([\d,]+) points", text)
+        if m:
+            self._seg_total_pts = int(m.group(1).replace(",", ""))
+        m = re.search(r"\[(\d+)/(\d+)\] (?:Fast )?Processing Tile", text)
         if m:
             self._seg_tile_index = int(m.group(1))
             self._seg_tiles_total = int(m.group(2))
             self._seg_region_frac = 0.0
+            # A directly-run engine carries the tile's size in this line; the
+            # editor's own runs stream slices on demand, so the placeholder is
+            # filled in from the tile's "[Tile Prep]" line instead.
+            self._seg_tile_start = time.time()
+        if text.startswith("All ") and "regions evaluated on GPU" in text:
+            self._seg_region_frac = 1.0
 
         self.lbl_seg_status.setText(text[:110])
         self.status_bar.showMessage(text[:160])
@@ -6629,13 +6692,46 @@ class MainWindow(QMainWindow):
         elif "Processing Tile" in text:
             self.log_console("TILE", f"--- {text} ---", level="info")
         elif "[Tile Prep]" in text:
-            self.log_console("TILE", text.replace("[Tile Prep]", "").strip(), level="info")
+            # "Generated 2201 sampling cylinders (radius=16.0m, step=3.0m)."
+            # Record this tile's cylinder count as its weight. Streaming runs
+            # slice tiles on demand, so the tile line carries no point count.
+            mc = re.search(r"Generated (\d+) sampling cylinders", text)
+            if mc:
+                self._seg_regions_est_cur = int(mc.group(1))
+            weights = self._seg_tile_weights
+            if not weights or weights[-1] > 0:
+                weights.append(0.0)
+            if mc:
+                weights[-1] = float(mc.group(1))
+            self.log_console("TILE", text.replace("[Tile Prep]", "").strip(), level="info",
+                             step=max(1, self._seg_tile_index),
+                             total=self._seg_tiles_total or None)
         elif "[Post-Process]" in text:
             self.log_console("FF3D", text.replace("[Post-Process]", "").strip(), level="info")
         elif "[Tile Save]" in text or "Saved segmented LAS to:" in text:
             self.log_console("TILE", text.replace("[Tile Save]", "").strip(), level="success")
         elif "Finished Fast in" in text or ("Finished in" in text and "trees assigned" in text):
             self.log_console("TILE", text, level="success")
+            # "1021 trees assigned (Global IDs: 0..1020)" pairs the two numbers:
+            # the reported count is offset-inclusive, so the running total is
+            # the high end of the global-ID range plus one.
+            ids = re.search(r"Global IDs: (\d+)\.\.(\d+)", text)
+            if ids:
+                self._seg_tree_offset = max(self._seg_tree_offset, int(ids.group(2)) + 1)
+            msec = re.search(r"Finished (?:Fast )?in ([\d.]+)s", text)
+            if msec and self._seg_regions_est_cur:
+                # "Finished in T" covers inference only. Post-processing (voting,
+                # dedup) and the LAS write run before this line prints, so the
+                # ETA must include them or it ends every tile minutes early.
+                # Measured from the engine's own tile-start line when available;
+                # else inference plus the 146 s observed between the last region
+                # and the tile line in the 20261119 run.
+                inference = max(1e-3, float(msec.group(1)))
+                wall = 0.0
+                if self._seg_tile_start:
+                    wall = max(0.0, time.time() - self._seg_tile_start - inference)
+                    self._seg_tile_start = None
+                self._seg_secs_per_cylinder = (inference + max(wall, 146.0)) / self._seg_regions_est_cur
         elif "[Merge Complete]" in text or ("Merged" in text and "points in" in text):
             self.log_console("FF3D", text, level="success")
         elif "BOUNDARY TREE STITCHER" in text:
@@ -6663,41 +6759,95 @@ class MainWindow(QMainWindow):
                              level="error" if text[:6].lower() in ("error", "trace") else "info")
 
     def _seg_region_progress(self, done: int, total: int):
-        """Percent, ETA and frequent console milestone from region k/n."""
+        """Percent, ETA and a rate-limited console milestone from region k/n.
+
+        Tract runs are bandwidth-bound on points: a 30M-point tile with 4144
+        cylinders takes 4-5x longer than a 6M-point tile with 2201, so the old
+        equal-weight-per-tile formula said "~1 h left" when more than half the
+        work was done. The work unit is the sampling *cylinder* (what the
+        engine counts); a cylinder costs a few hundred ms, so a projection in
+        cylinders x seconds-per-cylinder is well behaved while a tile runs.
+
+        Region cost is not uniform inside a tile: the earlier regions of a
+        tile cost far more per cylinder than the later ones on this pipeline.
+        Two numbers are therefore shown, because one cannot be both honest and
+        optimistic: the percent by work (a stable lower bound of the fraction
+        finished) and an ETA from the measured pace of the last *finished*
+        tile, which is only defined from tile 2 on. Before that the label
+        carries "≥~" and the projection is a lower bound.
+        """
         frac = max(0.0, min(1.0, done / total)) if total else 0.0
         self._seg_region_frac = frac
-        tiles = getattr(self, "_seg_tiles_total", 0)
-        tract = getattr(self, "_seg_mode_running", "single") == "tract"
-        if tract and tiles:
-            overall = (max(0, self._seg_tile_index - 1) + frac) / tiles
-        else:
-            overall = frac
-        pct = int(overall * 100)
+        tiles = getattr(self, "_seg_tiles_total", 0) or len(getattr(self, "_seg_tile_weights", []))
+        tract = getattr(self, "_seg_mode_running", "tract") == "tract"
+        weights = [w for w in getattr(self, "_seg_tile_weights", []) if w > 0]
+        elapsed = max(0.0, time.time() - getattr(self, "_seg_t0", time.time()))
+        where = f"tile {max(1, self._seg_tile_index)}/{tiles or '?'}" if tract else "single pass"
 
+        if tract:
+            # Work unit: sampling cylinders, counted cumulatively over the run.
+            # Completed tiles contributed their full count; the current tile
+            # contributes what it has covered so far.
+            pace = getattr(self, "_seg_secs_per_cylinder", None)
+            est_cur = getattr(self, "_seg_regions_est_cur", 0) or 0
+            if weights:
+                cur = weights[-1]
+                done_cyl = sum(weights[:-1]) + cur * frac
+            else:
+                cur = est_cur
+                done_cyl = cur * frac
+            unseen = max(0, (tiles or max(1, len(weights) or 1)) - max(1, len(weights) or 1))
+            mean_cyl = (sum(weights) / len(weights)) if weights else float(cur or 0)
+
+            # Fraction of the queue's cylinders already finished. Unseen tiles
+            # are assumed like the mean queued one; the queue runs in grid
+            # order and later tiles are heavier, so this stays a bound.
+            est_total = done_cyl + cur * (1.0 - frac) + unseen * mean_cyl
+            overall = min(0.999, done_cyl / est_total) if est_total > 0 else 0.0
+            eta = max(0.0, est_total - done_cyl) * pace if pace else 0.0
+            # A bound is only honest when the unseen tail is an assumption; once
+            # the pre-tiler has queued everything and a pace is known, it is not.
+            provisional = unseen > 0 or pace is None
+        else:
+            overall, provisional = frac, False
+            eta = elapsed * (1 - overall) / overall if overall > 0.02 else 0.0
+
+        if eta > 0:
+            prev = getattr(self, "_seg_left_secs", None)
+            if prev:
+                eta = min(max(eta, prev * 0.85), prev * 1.15)
+            self._seg_left_secs = eta
+
+        pct = int(overall * 100)
         self.bar_seg_progress.setRange(0, 100)
         self.bar_seg_progress.setValue(min(pct, 100))
-        elapsed = max(0.0, time.time() - getattr(self, "_seg_t0", time.time()))
-        eta = elapsed * (1 - overall) / overall if overall > 0.02 else 0.0
-        where = (f"tile {self._seg_tile_index}/{tiles}" if tract and tiles else "single pass")
+        left = f"{'≥~' if provisional else '~'}{_fmt_duration(eta)} left" if eta else "measuring pace…"
         self.lbl_seg_status.setText(
             f"{pct}% · {where} · region {done}/{total} · "
-            f"{_fmt_duration(elapsed)} elapsed · ~{_fmt_duration(eta)} left")
+            f"{_fmt_duration(elapsed)} elapsed · {left}")
         self.status_bar.showMessage(self.lbl_seg_status.text())
 
-        # Log milestone every 5% OR at least once every 45s during long runs
         now = time.time()
         last_t = getattr(self, "_seg_last_prog_log_t", 0.0)
         last_pct = getattr(self, "_seg_pct_logged", -1)
         if pct >= last_pct + 5 or (now - last_t) >= 45.0 or done == total:
             self._seg_pct_logged = (pct // 5) * 5
             self._seg_last_prog_log_t = now
+            crowns = getattr(self, "_seg_tree_offset", 0)
             self.log_console(
                 "FF3D", f"Progress {pct}% · {where} · region {done}/{total} ({(done/total*100):.1f}% tile) · "
-                        f"{_fmt_duration(elapsed)} elapsed, ~{_fmt_duration(eta)} left",
+                        f"{_fmt_duration(elapsed)} elapsed, {left}"
+                        + (f" · {crowns} crowns so far" if crowns else "")
+                        + ("  [est: lower bound]" if provisional else ""),
                 level="info")
 
     def _on_seg_tick(self):
-        """Live tile progress from ForestFormer3D's tract progress file."""
+        """Live tile progress from ForestFormer3D's tract progress file.
+
+        The engine only writes that file when a tile completes, so between
+        tiles it is the authoritative tree count but not a progress source;
+        percent inside a tile comes from the region counter instead.
+        """
         if getattr(self, "seg_worker", None) is None:
             return
         pf = os.path.join(getattr(self, "_seg_run_dir", "") or "", "tract_tiling_progress.json")
@@ -6712,8 +6862,21 @@ class MainWindow(QMainWindow):
                 self._seg_tiles_logged = done
                 self.log_console("FF3D", f"Tiled tract: {done} tile(s) segmented, "
                                          f"{trees or 0} trees found so far", level="info")
+            if trees is not None:
+                self._seg_tree_offset = max(getattr(self, "_seg_tree_offset", 0), int(trees))
         except (OSError, ValueError):
             pass
+
+        # Pre-tiling has no region counter, so drive the bar from the master's
+        # streamed point count — but only while the bar is still indeterminate
+        # (it is exactly then that no region progress has been reported yet).
+        if getattr(self, "_seg_mode_running", "single") == "tract" \
+                and self.bar_seg_progress.minimum() != self.bar_seg_progress.maximum():
+            frac = max(0.0, min(1.0, getattr(self, "_seg_pre_tile", 0.0)))
+            self.bar_seg_progress.setRange(0, 20)
+            self.bar_seg_progress.setValue(int(frac * 20))
+            self.lbl_seg_status.setText(
+                f"Pre-tiling {frac * 100:.0f}% · extracting spatial tiles from the master cloud...")
 
     def _on_seg_finished(self, res: dict):
         self.bar_seg_progress.setRange(0, 100)

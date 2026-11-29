@@ -77,7 +77,31 @@ def _configure_linux_platform_theme():
         os.environ["QT_QPA_PLATFORMTHEME"] = "xdgdesktopportal"
 
 
+def _warn_if_code_changed(app_dir: Path):
+    """Say so when Python sources were edited after this process started them.
+
+    Editing app_window.py / pointcloud_manager.py does NOT hot-reload a running
+    Qt app: the classes were compiled at import. Without this notice the fixes
+    look applied when they will only take effect after a restart.
+    """
+    started = getattr(sys, "_potree_started_at", None)
+    if started is None:
+        return
+    newer = []
+    for name in ("app_window.py", "pointcloud_manager.py", "server.py", "ff3d_module.py"):
+        f = app_dir / name
+        try:
+            if f.is_file() and f.stat().st_mtime > started:
+                newer.append(name)
+        except OSError:
+            pass
+    if newer:
+        print("[Init] NOTE: " + ", ".join(newer) + " changed after this process loaded it; "
+              "the edits are NOT live. Restart the editor to pick them up.")
+
+
 def main():
+    sys._potree_started_at = __import__("time").time()
     # Configure UTF-8 on Windows
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(encoding='utf-8', errors='replace')
@@ -115,6 +139,7 @@ def main():
     print(f"[Init] App Directory   : {app_dir}")
     print(f"[Init] Web Assets      : {web_dir}")
     print(f"[Init] Potree Core Lib : {potree_dir}  ({why})")
+    _warn_if_code_changed(app_dir)
 
     # Initialize Point Cloud Manager (Python / laspy)
     manager = PointCloudManager()
