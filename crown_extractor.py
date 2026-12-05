@@ -167,6 +167,11 @@ def compute_concave_hull_2d(pts: np.ndarray, alpha: float = 1.5) -> Optional[np.
 
     Falls back to the convex hull if the point set is too small, collinear,
     or if ``alpha`` disconnects/breaks closed outer boundary loops.
+
+    Known limitation: when the alpha shape disconnects into several loops
+    (merged canopies, interior crowns), only the LARGEST loop is returned —
+    interior crowns are dropped, not merged. Multi-loop extraction would
+    change the one-crown-per-tree contract and is a product decision.
     """
     pts = np.asarray(pts, dtype=np.float64)
     if pts.ndim != 2 or pts.shape[0] < 4:
@@ -239,35 +244,53 @@ def compute_concave_hull_2d(pts: np.ndarray, alpha: float = 1.5) -> Optional[np.
     return best_ring
 
 
+def _rdp_perp_dists(points: np.ndarray, start: np.ndarray, end: np.ndarray) -> np.ndarray:
+    """Perpendicular distances of points[1:-1] to the segment start→end."""
+    seg = end - start
+    seg_len_sq = float(seg[0] * seg[0] + seg[1] * seg[1])
+    mid = points[1:-1]
+    if seg_len_sq <= 1e-18:
+        return np.hypot(mid[:, 0] - start[0], mid[:, 1] - start[1])
+    t = np.clip(((mid[:, 0] - start[0]) * seg[0] + (mid[:, 1] - start[1]) * seg[1]) / seg_len_sq, 0.0, 1.0)
+    proj_x = start[0] + t * seg[0]
+    proj_y = start[1] + t * seg[1]
+    return np.hypot(mid[:, 0] - proj_x, mid[:, 1] - proj_y)
+
+
 def _rdp_open(points: np.ndarray, tol: float) -> np.ndarray:
-    """Ramer-Douglas-Peucker simplification for an open 2D polyline."""
+    """Ramer-Douglas-Peucker simplification for an open 2D polyline.
+
+    Iterative (explicit stack): the recursive form hits Python's recursion
+    limit on ~1000+ vertex rings whose max deviation sits near one end
+    (spiral/lobed crowns), raising RecursionError mid-extraction.
+    """
+    points = np.asarray(points, dtype=np.float64)
     n = len(points)
     if n <= 2:
         return points
 
-    start = points[0]
-    end = points[-1]
-    seg = end - start
-    seg_len_sq = float(seg[0] * seg[0] + seg[1] * seg[1])
+    # Stack entries: (start_idx, end_idx, keep_split) — a segment is only
+    # simplified once its farthest interior point is known.
+    keep = np.zeros(n, dtype=bool)
+    keep[0] = True
+    keep[n - 1] = True
+    stack = [(0, n - 1)]
+    while stack:
+        i, j = stack.pop()
+        if j <= i + 1:
+            continue
+        mid = points[i + 1:j]
+        dists = _rdp_perp_dists(points[i:j + 1], points[i], points[j])
+        max_idx = int(np.argmax(dists))
+        if float(dists[max_idx]) <= tol:
+            continue  # whole span collapses to its endpoints (already kept)
+        split = i + 1 + max_idx
+        keep[split] = True
+        stack.append((i, split))
+        stack.append((split, j))
 
-    mid = points[1:-1]
-    if seg_len_sq <= 1e-18:
-        dists = np.hypot(mid[:, 0] - start[0], mid[:, 1] - start[1])
-    else:
-        t = np.clip(((mid[:, 0] - start[0]) * seg[0] + (mid[:, 1] - start[1]) * seg[1]) / seg_len_sq, 0.0, 1.0)
-        proj_x = start[0] + t * seg[0]
-        proj_y = start[1] + t * seg[1]
-        dists = np.hypot(mid[:, 0] - proj_x, mid[:, 1] - proj_y)
-
-    max_idx = int(np.argmax(dists))
-    max_dist = float(dists[max_idx])
-    if max_dist <= tol:
-        return np.vstack([start, end])
-
-    split = max_idx + 1
-    left = _rdp_open(points[: split + 1], tol)
-    right = _rdp_open(points[split:], tol)
-    return np.vstack([left[:-1], right])
+    idx = np.flatnonzero(keep)
+    return points[idx]
 
 
 def simplify_closed_ring(ring: np.ndarray, tolerance: float) -> np.ndarray:
@@ -428,6 +451,77 @@ def _accumulate_chunk(
     _dedup_sorted_tree_cells(tid, gx, gy, tree_cells)
 
 
+def _dilate_ring_outward(ring: np.ndarray, amount: float) -> np.ndarray:
+    """Offset a CCW ring outward by `amount` via parallel edge intersection.
+
+    Crown hulls are built on quantized grid-cell CENTRES, so every polygon is
+    inset by up to half a cell per side (a systematic area undercount of
+    roughly perimeter * grid_res / 2). Dilating by grid_res/2 restores the
+    footprint to first order.
+
+    Miter-style: consecutive offset edge lines are intersected; near-parallel
+    vertices fall back to the vertex-normal bisector. Guards return the
+    original ring when the offset degenerates (non-finite, non-positive, or
+    above the convex Minkowski area bound — a self-intersection signature).
+    """
+    ring = _ensure_ccw(np.asarray(ring, dtype=np.float64))
+    n = len(ring)
+    if amount <= 0.0 or n < 3:
+        return ring
+    orig_area = _signed_area_2d(ring)
+    if orig_area <= 1e-9:
+        return ring
+
+    out = np.empty_like(ring)
+    for k in range(n):
+        p_prev = ring[(k - 1) % n]
+        p = ring[k]
+        p_next = ring[(k + 1) % n]
+        e1 = p - p_prev
+        e2 = p_next - p
+        l1 = float(np.hypot(e1[0], e1[1]))
+        l2 = float(np.hypot(e2[0], e2[1]))
+        if l1 < 1e-12 or l2 < 1e-12:
+            # Degenerate spike: push along the available normal only.
+            if l1 >= 1e-12:
+                e, l = e1, l1
+            else:
+                e, l = e2, l2
+            nrm = np.array([e[1], -e[0]]) / l
+            out[k] = p + nrm * amount
+            continue
+        # CCW winding: outward normal of an edge is its direction rotated -90°.
+        n1 = np.array([e1[1], -e1[0]]) / l1
+        n2 = np.array([e2[1], -e2[0]]) / l2
+        # Offset edge lines: (p_prev + n1*a) -> (p + n1*a)  and
+        # (p + n2*a) -> (p_next + n2*a); intersect for the miter vertex.
+        a1 = p_prev + n1 * amount
+        d1 = e1 / l1
+        b1 = p + n2 * amount
+        d2 = e2 / l2
+        cross = float(d1[0] * d2[1] - d1[1] * d2[0])
+        if abs(cross) < 1e-9:
+            bis = n1 + n2
+            nb = float(np.hypot(bis[0], bis[1]))
+            out[k] = p + (bis / nb if nb > 1e-12 else n1) * amount
+            continue
+        w = b1 - a1
+        t = float((w[0] * d2[1] - w[1] * d2[0]) / cross)
+        out[k] = a1 + t * d1
+
+    new_area = _signed_area_2d(out)
+    if not np.isfinite(new_area) or new_area <= orig_area:
+        return ring
+    # Sanity bound: a valid parallel offset grows the area by roughly
+    # perimeter*amount plus corner terms; miter corners contribute up to
+    # ~4*amount^2 per vertex, so allow 4*n*amount^2 of slack. Runaway growth
+    # beyond that is a self-intersection signature — fall back to the ring.
+    perim = float(np.sum(np.hypot(*(ring - np.roll(ring, -1, axis=0)).T)))
+    if new_area > orig_area + perim * amount + 4.0 * n * amount * amount + 1e-9:
+        return ring
+    return out
+
+
 def _finalize_crowns(
     tree_stats: Dict[int, List[float]],
     tree_cells: Dict[int, List[Tuple[np.ndarray, np.ndarray]]],
@@ -509,6 +603,11 @@ def _finalize_crowns(
         if ring_local is None or len(ring_local) < 3:
             skipped += 1
             continue
+
+        # The hull runs through grid-cell centres, inset by up to half a cell
+        # per side; dilate by grid_res/2 to restore the true crown footprint
+        # (guarded — degenerates fall back to the undilated ring).
+        ring_local = _dilate_ring_outward(ring_local, float(grid_res) * 0.5)
 
         if simplify_tol > 0.0:
             ring_local = simplify_closed_ring(ring_local, float(simplify_tol))
