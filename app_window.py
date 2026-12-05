@@ -36,6 +36,7 @@ from server import HybridServer
 from settings_store import SettingsStore
 from workspace import Workspace
 from conversion_dialog import ConversionDialog, find_potree_converter
+from reconstruction import fit_trunk_cylinder
 
 
 def _fmt_duration(seconds: float) -> str:
@@ -216,6 +217,67 @@ class CrownExtractionWorker(QThread):
                 self.finished.emit(res)
         except CrownExtractionCancelled:
             self.cancelled.emit()
+        except Exception as e:
+            self.error.emit(str(e))
+
+
+class TrunkFitWorker(QThread):
+    """Extract the current tree's trunk points and fit a cylinder, off the GUI thread."""
+    finished = pyqtSignal(dict)
+    error = pyqtSignal(str)
+
+    def __init__(self, manager: PointCloudManager, itc: int):
+        super().__init__()
+        self.manager = manager
+        self.itc = int(itc)
+
+    def run(self):
+        try:
+            pts = self.manager.get_trunk_points(self.itc)
+            if pts is None or len(pts) == 0:
+                self.finished.emit({"itc": self.itc, "fit": None})
+                return
+            fit = fit_trunk_cylinder(pts)
+            self.finished.emit({"itc": self.itc, "fit": fit})
+        except Exception as e:
+            self.error.emit(str(e))
+
+
+class CircleStackWorker(QThread):
+    """Slice the tree's trunk into slabs of `band` metres and fit a circle to each."""
+    finished = pyqtSignal(dict)
+    error = pyqtSignal(str)
+
+    def __init__(self, manager: PointCloudManager, itc: int, band: float = 1.0,
+                 rmin: float = 0.0, rmax: float = 1e9):
+        super().__init__()
+        self.manager = manager
+        self.itc = int(itc)
+        self.band = float(band)
+        self.rmin = float(rmin)
+        self.rmax = float(rmax)
+
+    def run(self):
+        try:
+            from trunk_flatten import slice_by_bands, flatten_to_plane
+            pts = self.manager.get_trunk_points(self.itc, with_intensity=True)
+            if pts is None or len(pts) == 0:
+                self.finished.emit({"itc": self.itc, "bands": [], "axis": None})
+                return
+            # Drop weak returns (intensity < 15000) before fitting, same as 2D view.
+            if pts.shape[1] > 3:
+                pts = pts[pts[:, 3] >= 15000]
+            if len(pts) == 0:
+                self.finished.emit({"itc": self.itc, "bands": [], "axis": None})
+                return
+            flat = flatten_to_plane(pts[:, :3])
+            bands = slice_by_bands(pts, band=self.band, ground=None, grid_size=0.05, min_intensity=0)
+            from trunk_flatten import detect_branches
+            bands = detect_branches(bands)
+            bands = [b for b in bands if not b.get("circle_world")
+                     or (self.rmin <= b["circle_world"]["radius"] <= self.rmax)]
+            axis = flat["axis"].tolist() if flat else None
+            self.finished.emit({"itc": self.itc, "bands": bands, "axis": axis})
         except Exception as e:
             self.error.emit(str(e))
 
@@ -1088,7 +1150,10 @@ class MainWindow(QMainWindow):
         self.review_panel = self.create_review_panel()
         self.review_panel.setMinimumWidth(300)
         self.review_panel.setMaximumWidth(460)
-        self.review_panel.setVisible(True)
+        # The Filter / Auto Review panel belongs to the Forestry tab only; it is
+        # shown/hidden by _on_sidebar_tab_changed. The sidebar opens on Layers, so
+        # start hidden.
+        self.review_panel.setVisible(False)
 
         splitter.addWidget(sidebar)
         splitter.addWidget(self.web_view)
@@ -1391,6 +1456,7 @@ class MainWindow(QMainWindow):
             "GPU": "#f59e0b",       # amber
             "EXPORT": "#10b981",    # emerald
             "OCTREE": "#0284c7",    # blue
+            "RECON": "#f97316",     # orange (reconstruction)
             "DB": "#6366f1",        # indigo
             "INDEX": "#3b82f6",     # royal blue
             "COMPLETE": "#10b981",  # emerald
@@ -1881,6 +1947,9 @@ class MainWindow(QMainWindow):
             self.btn_tab_filter.setVisible(is_forestry)
         if hasattr(self, "btn_tab_ai"):
             self.btn_tab_ai.setVisible(is_forestry)
+        # The right-hand Filter / Auto Review panel is only shown on the Forestry tab.
+        if hasattr(self, "review_panel"):
+            self.review_panel.setVisible(is_forestry)
         # Keep the ribbon page in sync if currently on Filter or AI tab and leaving Forestry
         if not is_forestry and self.ribbon_stack.currentIndex() in (4, 5):
             self.ribbon_stack.setCurrentIndex(2)  # Layers page
@@ -2472,8 +2541,196 @@ class MainWindow(QMainWindow):
         self.review_tabs.setObjectName("reviewTabs")
         self.review_tabs.addTab(self._create_filter_panel(), "Filter")
         self.review_tabs.addTab(self.create_auto_review_tab(), "Auto Review")
+        self.review_tabs.addTab(self.create_reconstruction_tab(), "Reconstruction")
         v.addWidget(self.review_tabs)
         return container
+
+    def create_reconstruction_tab(self) -> QWidget:
+        """Reconstruction tools for the current tree. First step: fit a cylinder to
+        the trunk (wood) points the segmentation model labelled."""
+        page = QWidget()
+        v = QVBoxLayout(page)
+        v.setContentsMargins(10, 10, 10, 10)
+        v.setSpacing(8)
+
+        lbl = QLabel("TRUNK RECONSTRUCTION")
+        lbl.setStyleSheet(
+            "color: #38bdf8; font-size: 11px; font-weight: 700; letter-spacing: 0.06em;")
+        v.addWidget(lbl)
+
+        info = QLabel(
+            "Fit a right circular cylinder to the current tree's trunk (wood) points. "
+            "View a tree in the Forestry tab, then fit to recover radius, height and axis.")
+        info.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        info.setWordWrap(True)
+        v.addWidget(info)
+
+        self.btn_fit_trunk = QPushButton("Fit Trunk Cylinder")
+        self.btn_fit_trunk.setObjectName("btnSuccess")
+        self.btn_fit_trunk.setStyleSheet("padding: 6px 10px; font-size: 11px; font-weight: 700;")
+        self.btn_fit_trunk.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_fit_trunk.clicked.connect(self._fit_trunk_cylinder_action)
+        v.addWidget(self.btn_fit_trunk)
+
+        slab_row = QHBoxLayout()
+        slab_lbl = QLabel("Slab height (m):")
+        slab_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.spin_slab_height = QDoubleSpinBox()
+        self.spin_slab_height.setRange(0.1, 20.0)
+        self.spin_slab_height.setSingleStep(0.5)
+        self.spin_slab_height.setValue(1.0)
+        self.spin_slab_height.setDecimals(2)
+        slab_row.addWidget(slab_lbl)
+        slab_row.addWidget(self.spin_slab_height)
+        v.addLayout(slab_row)
+
+        rad_row = QHBoxLayout()
+        rmin_lbl = QLabel("Radius min (m):")
+        rmin_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.spin_rmin = QDoubleSpinBox()
+        self.spin_rmin.setRange(0.0, 50.0); self.spin_rmin.setSingleStep(0.05)
+        self.spin_rmin.setValue(0.0); self.spin_rmin.setDecimals(2)
+        rmax_lbl = QLabel("max:")
+        rmax_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.spin_rmax = QDoubleSpinBox()
+        self.spin_rmax.setRange(0.0, 50.0); self.spin_rmax.setSingleStep(0.05)
+        self.spin_rmax.setValue(0.0); self.spin_rmax.setDecimals(2)
+        self.spin_rmax.setSpecialValueText("∞")  # 0 = no upper limit
+        rad_row.addWidget(rmin_lbl); rad_row.addWidget(self.spin_rmin)
+        rad_row.addWidget(rmax_lbl); rad_row.addWidget(self.spin_rmax)
+        v.addLayout(rad_row)
+
+        self.btn_show_circles = QPushButton("Generate Circle Stack")
+        self.btn_show_circles.setObjectName("btnSuccess")
+        self.btn_show_circles.setStyleSheet("padding: 6px 10px; font-size: 11px; font-weight: 700;")
+        self.btn_show_circles.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_show_circles.clicked.connect(self._show_circle_stack_action)
+        v.addWidget(self.btn_show_circles)
+
+        self.lbl_recon_status = QLabel("No fit yet.")
+        self.lbl_recon_status.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.lbl_recon_status.setWordWrap(True)
+        v.addWidget(self.lbl_recon_status)
+
+        grid = QGridLayout()
+        grid.setSpacing(4)
+        self._recon_labels = {}
+        rows = [
+            ("radius", "Radius"),
+            ("height", "Height"),
+            ("diameter", "Diameter (DBH-style)"),
+            ("axis", "Axis (x, y, z)"),
+            ("verticality", "Verticality"),
+            ("rmse", "Radial RMSE"),
+            ("n_points", "Trunk points"),
+        ]
+        for i, (key, text) in enumerate(rows):
+            k = QLabel(text)
+            k.setStyleSheet("color: #94a3b8; font-size: 11px;")
+            val = QLabel("—")
+            val.setStyleSheet("color: #f8fafc; font-size: 11px; font-weight: 600;")
+            val.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            grid.addWidget(k, i, 0)
+            grid.addWidget(val, i, 1)
+            self._recon_labels[key] = val
+        v.addLayout(grid)
+        v.addStretch()
+        return page
+
+    def _show_circle_stack_action(self):
+        """Fit a circle to each trunk slab (height from spin_slab_height) and render in 3D."""
+        if not self.manager.las_path and self.manager.las_data is None:
+            self.lbl_recon_status.setText("Open a LAS/LAZ cloud first.")
+            self.log_console("RECON", "Circle stack: open a LAS/LAZ cloud first.", level="warn")
+            return
+        itc = int(self.spin_tree_view.value()) if hasattr(self, "spin_tree_view") else 0
+        if itc <= 0:
+            self.lbl_recon_status.setText("Enter / view a tree ID first.")
+            return
+        if getattr(self, "_circle_worker", None) is not None and self._circle_worker.isRunning():
+            return
+        band = float(self.spin_slab_height.value()) if hasattr(self, "spin_slab_height") else 1.0
+        rmin = float(self.spin_rmin.value()) if hasattr(self, "spin_rmin") else 0.0
+        rmax_v = float(self.spin_rmax.value()) if hasattr(self, "spin_rmax") else 0.0
+        rmax = rmax_v if rmax_v > 0 else 1e9
+        self.btn_show_circles.setEnabled(False)
+        self.lbl_recon_status.setText(f"Fitting {band:g} m slab circles for Tree #{itc}…")
+        self.log_console("RECON", f"Circle stack: fitting {band:g} m slabs for Tree #{itc}…", level="info")
+        self._circle_worker = CircleStackWorker(self.manager, itc, band=band, rmin=rmin, rmax=rmax)
+        self._circle_worker.finished.connect(self._on_circle_stack_finished)
+        self._circle_worker.error.connect(self._on_trunk_fit_error)
+        self._circle_worker.start()
+
+    def _on_circle_stack_finished(self, result: dict):
+        self.btn_show_circles.setEnabled(True)
+        bands = result.get("bands", [])
+        axis = result.get("axis")
+        itc = result.get("itc")
+        n_circles = sum(1 for b in bands if b.get("circle_world"))
+        if not bands:
+            self.lbl_recon_status.setText(f"Tree #{itc}: no trunk points to slice.")
+            return
+        self.lbl_recon_status.setText(
+            f"Tree #{itc}: {n_circles}/{len(bands)} slab circles fitted.")
+        self.log_console("RECON", f"Tree #{itc}: {n_circles}/{len(bands)} slab circles fitted.", level="success")
+        params = dict(bands=bands, axis=axis if axis else [0, 0, 1])
+        self._run_js(f"if (window.showTrunkCircles) window.showTrunkCircles({json.dumps(bands)}, {json.dumps(axis if axis else [0,0,1])});")
+
+    def _fit_trunk_cylinder_action(self):
+        """Kick off a trunk cylinder fit for the tree currently in the Forestry view."""
+        if not self.manager.las_path and self.manager.las_data is None:
+            self.lbl_recon_status.setText("Open a LAS/LAZ cloud first.")
+            self.log_console("RECON", "Trunk fit: open a LAS/LAZ cloud first.", level="warn")
+            return
+        itc = int(self.spin_tree_view.value()) if hasattr(self, "spin_tree_view") else 0
+        if itc <= 0:
+            self.lbl_recon_status.setText("Enter / view a tree ID (Forestry tab) first.")
+            self.log_console("RECON", "Trunk fit: enter or view a tree ID in the Forestry tab first.", level="warn")
+            return
+        if getattr(self, "_trunk_fit_worker", None) is not None and self._trunk_fit_worker.isRunning():
+            return
+        self.btn_fit_trunk.setEnabled(False)
+        self.lbl_recon_status.setText(f"Fitting trunk cylinder for Tree #{itc}…")
+        self.log_console("RECON", f"Trunk fit started for Tree #{itc} — extracting wood points…", level="info")
+        self._trunk_fit_worker = TrunkFitWorker(self.manager, itc)
+        self._trunk_fit_worker.finished.connect(self._on_trunk_fit_finished)
+        self._trunk_fit_worker.error.connect(self._on_trunk_fit_error)
+        self._trunk_fit_worker.start()
+
+    def _on_trunk_fit_finished(self, result: dict):
+        self.btn_fit_trunk.setEnabled(True)
+        fit = result.get("fit")
+        itc = result.get("itc")
+        if not fit:
+            self.lbl_recon_status.setText(
+                f"Tree #{itc}: no trunk points found (need a segmented wood label).")
+            for lab in self._recon_labels.values():
+                lab.setText("—")
+            self.log_console("RECON", f"Tree #{itc}: no trunk (wood) points found — nothing to fit.", level="warn")
+            self._run_js("if (window.clearTrunkCylinder) window.clearTrunkCylinder();")
+            return
+        ax = fit["axis"]
+        self._recon_labels["radius"].setText(f"{fit['radius']:.3f} m")
+        self._recon_labels["height"].setText(f"{fit['height']:.2f} m")
+        self._recon_labels["diameter"].setText(f"{2*fit['radius']:.3f} m")
+        self._recon_labels["axis"].setText(f"{ax[0]:.2f}, {ax[1]:.2f}, {ax[2]:.2f}")
+        self._recon_labels["verticality"].setText(f"{fit['verticality']:.3f}")
+        self._recon_labels["rmse"].setText(f"{fit['rmse']:.4f} m")
+        self._recon_labels["n_points"].setText(f"{fit['n_points']:,}")
+        self.lbl_recon_status.setText(
+            f"Tree #{itc}: cylinder fitted to {fit['n_points']:,} trunk points.")
+        self.log_console("RECON", f"Trunk cylinder Tree #{itc}: r={fit['radius']:.3f} m, "
+                         f"h={fit['height']:.2f} m, RMSE={fit['rmse']:.4f} m", level="success")
+        # Render the fitted cylinder in the 3D viewport (absolute coords, same frame
+        # as the tree overlay).
+        params = {"center": fit["center"], "axis": fit["axis"],
+                  "radius": fit["radius"], "height": fit["height"]}
+        self._run_js(f"if (window.showTrunkCylinder) window.showTrunkCylinder({json.dumps(params)});")
+
+    def _on_trunk_fit_error(self, msg: str):
+        self.btn_fit_trunk.setEnabled(True)
+        self.lbl_recon_status.setText(f"Fit failed: {msg}")
+        self.log_console("RECON", f"Trunk fit failed: {msg}", level="error")
 
     def _create_filter_panel(self) -> QWidget:
         """Filter Mode switch plus the per-stand Filter / Reset actions."""
@@ -2540,9 +2797,18 @@ class MainWindow(QMainWindow):
         self.show_review_panel()
 
     def show_review_panel(self):
-        """Ensure the right-hand panel is visible."""
+        """Ensure the right-hand panel is visible — Forestry tab only.
+
+        The panel belongs to the Forestry tab, so if a tree-review action asks for
+        it while another tab is active, switch to Forestry (which shows the panel
+        via _on_sidebar_tab_changed) rather than revealing it out of context.
+        """
         panel = getattr(self, "review_panel", None)
-        if panel is not None:
+        if panel is None:
+            return
+        if hasattr(self, "sidebar_tabs") and self.sidebar_tabs.currentIndex() != 1:
+            self.sidebar_tabs.setCurrentIndex(1)
+        else:
             panel.setVisible(True)
 
     def create_auto_review_tab(self) -> QWidget:

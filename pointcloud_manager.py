@@ -1976,6 +1976,100 @@ class PointCloudManager:
             self._tree_cache[itc_val] = res
         return res
 
+    def get_trunk_points(self, itc_value: int, with_intensity: bool = False) -> Optional[np.ndarray]:
+        """Stream out the trunk (wood) points of one tree as an (N,3) array
+        (or (N,4) with intensity when with_intensity).
+
+        Trunk is identified by the ForestFormer3D semantic label (semantic_pred==1
+        = wood) when present, else ASPRS classification==4 (wood). If neither label
+        exists, falls back to all points of the tree. Reads the LAS in chunks, so it
+        never loads the whole cloud; used by the Reconstruction tab's cylinder fit.
+        """
+        path = self.las_path
+        if not path or not os.path.exists(path):
+            return None
+        itc_value = int(itc_value)
+
+        # Instant path: if the cloud is already in RAM, filter it directly.
+        if self.las_data is not None:
+            dims = [d.name for d in self.las_data.point_format.dimensions]
+            itc_name = next((n for n in ("itc", "treeID", "tree_id") if n in dims), None)
+            if itc_name is None:
+                return None
+            m = np.asarray(getattr(self.las_data, itc_name)) == itc_value
+            if "semantic_pred" in dims:
+                m = m & (np.asarray(self.las_data.semantic_pred) == 1)
+            elif "classification" in dims:
+                m = m & (np.asarray(self.las_data.classification) == 4)
+            if not m.any():
+                return np.empty((0, 4 if with_intensity else 3), dtype=np.float64)
+            cols = [np.asarray(self.las_data.x[m], dtype=np.float64),
+                    np.asarray(self.las_data.y[m], dtype=np.float64),
+                    np.asarray(self.las_data.z[m], dtype=np.float64)]
+            if with_intensity:
+                cols.append(np.asarray(self.las_data.intensity[m], dtype=np.float64)
+                            if "intensity" in dims else np.zeros(int(m.sum())))
+            return np.column_stack(cols)
+
+        tx, ty, tz, ti = [], [], [], []   # trunk (wood) points (+intensity)
+        ax, ay, az = [], [], []      # all points of the tree (fallback)
+        with laspy.open(path) as reader:
+            dims = [d.name for d in reader.header.point_format.dimensions]
+            itc_name = next((n for n in ("itc", "treeID", "tree_id") if n in dims), None)
+            if itc_name is None:
+                return None
+            has_sem = "semantic_pred" in dims
+            has_cls = "classification" in dims
+            has_int = "intensity" in dims
+
+            # Fast path: reuse the editor's tree/chunk index to seek only the
+            # chunks that contain this tree (same as get_tree_points), instead of
+            # scanning the whole cloud. Fall back to a full scan if no index.
+            def _indexed_chunks():
+                if self._tree_index is not None and self._chunk_index \
+                        and itc_value in self._tree_index:
+                    for i in self._tree_index[itc_value]:
+                        c = self._chunk_index[i]
+                        reader.seek(c["point_offset"])
+                        yield reader.read_points(c["count"])
+                elif self._chunk_index:
+                    for c in self._chunk_index:
+                        if c.get("min_itc", 0) <= itc_value <= c.get("max_itc", 0):
+                            reader.seek(c["point_offset"])
+                            yield reader.read_points(c["count"])
+                else:
+                    for chunk in reader.chunk_iterator(2_000_000):
+                        yield chunk
+
+            for chunk in _indexed_chunks():
+                tid = np.asarray(getattr(chunk, itc_name))
+                m = (tid == itc_value)
+                if not m.any():
+                    continue
+                ax.append(np.asarray(chunk.x[m], dtype=np.float64))
+                ay.append(np.asarray(chunk.y[m], dtype=np.float64))
+                az.append(np.asarray(chunk.z[m], dtype=np.float64))
+                if has_sem:
+                    trunk = m & (np.asarray(chunk.semantic_pred) == 1)
+                elif has_cls:
+                    trunk = m & (np.asarray(chunk.classification) == 4)
+                else:
+                    trunk = None
+                if trunk is not None and trunk.any():
+                    tx.append(np.asarray(chunk.x[trunk], dtype=np.float64))
+                    ty.append(np.asarray(chunk.y[trunk], dtype=np.float64))
+                    tz.append(np.asarray(chunk.z[trunk], dtype=np.float64))
+                    if has_int:
+                        ti.append(np.asarray(chunk.intensity[trunk], dtype=np.float64))
+        if tx:
+            cols = [np.concatenate(tx), np.concatenate(ty), np.concatenate(tz)]
+            if with_intensity:
+                cols.append(np.concatenate(ti) if ti else np.zeros(len(cols[0])))
+            return np.column_stack(cols)
+        if ax:
+            return np.column_stack([np.concatenate(ax), np.concatenate(ay), np.concatenate(az)])
+        return np.empty((0, 4 if with_intensity else 3), dtype=np.float64)
+
     @_synchronized
     def export_tree_points(self, output_path: str, itc_value: int,
                            x: Optional[float] = None, y: Optional[float] = None,

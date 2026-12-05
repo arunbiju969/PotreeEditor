@@ -51,6 +51,8 @@ A desktop point cloud viewer and editing environment combining:
 * **Optimistic Visual Staging:** Delineated tree crowns and noise areas are highlighted immediately in the 3D viewport with closed colored line loops, glowing vertices, and floating 3D text billboards (`Tree #101`, `Noise (7)`).
 * **Categorized Top Ribbon Bar:** Clean tabbed ribbon bar with `File`, `Point`, `Layers`, `Settings`, `Segmentation` (plus `Filter` and `AI` while the Forestry tab is open) for uncluttered, modern desktop workflows.
 * **Full ForestFormer3D Pipeline from the UI:** Pick any LAS/LAZ on the `Segmentation` tab and run tiled-tract or single-cloud instance segmentation with editable radius, voxel step, score threshold, tiling and ROI, then load the stitched result straight into the viewport.
+* **Trunk Reconstruction (in development):** Structural descriptors for segmented trees — PCA long-axis estimation, cylinder fitting, and density-grid cross-section flattening — with a standalone debug viewer (`--trunk-viewer`, http://127.0.0.1:8190).
+* **SegmentAnyTreeV2 Reimplementation (`satv2/`):** An experimental, dependency-free reimplementation of the SegmentAnyTreeV2 tree-instance model (PTv3 backbone + Mask2Former-style decoder) targeting the existing CUDA environment. Architecture validated end-to-end on synthetic scenes; not yet a trained forest model.
 * **Single-Pass Deferred Commit:** When ready, a background streaming worker updates millions of points chunk-by-chunk in a single pass without memory overhead.
 * **Auto-Incrementing Tree IDs:** Automatically increments the Tree ID for rapid sequential crown drafting.
 * **Individual Staged Edit Management:** Active staged edits are tracked in a sidebar table with individual deletion buttons and a master clear button.
@@ -140,6 +142,36 @@ Runs land in the workspace at `<master>.potreeedit/segmented/pipeline/` as `<ste
 
 ---
 
+## Experimental: Trunk Reconstruction
+
+Work in progress toward structural tree models from segmentation output:
+
+| Module | Role |
+|---|---|
+| [`reconstruction.py`](reconstruction.py) | Robust closed-form trunk cylinder fit: PCA long axis → perpendicular projection → Kasa circle fit → radius/height/axis/verticality with radial RMSE quality |
+| [`trunk_flatten.py`](trunk_flatten.py) | Step 1 of the new method: project trunk points onto the plane perpendicular to the PCA axis and locate the densest cross-section region via a binned density grid — no forced-circle assumption |
+| [`trunk_viewer.py`](trunk_viewer.py) | Standalone debug viewer for the flatten/fit step on http://127.0.0.1:8190 |
+
+Launch the debug viewer with:
+
+```bash
+python main.py --trunk-viewer [--las <cloud.laz/las>]
+```
+
+## Experimental: SegmentAnyTreeV2 (`satv2/`)
+
+A from-scratch reimplementation of **SegmentAnyTreeV2** (Wielgosz, Puliti, Astrup, NIBIO — arXiv:2606.08206v2) built to run on the project's existing CUDA environment with **zero new dependencies** (torch, spconv, torch_scatter, torch_cluster — all already in `~/.venvs/ff3d`). The official PTv3 source is vendored under `satv2/backbone/ptv3/` and decoupled from Pointcept.
+
+**Status:** architecture built and validated end-to-end — it trains and segments correctly on a controlled synthetic scene (5/5 trees recovered). It is **not** a trained forest model yet; paper-level accuracy needs real labelled data and a long training run. See [`satv2/README.md`](satv2/README.md) for the full architecture→paper mapping and test instructions:
+
+```bash
+~/.venvs/ff3d/bin/python satv2/tests/test_ptv3_forward.py
+~/.venvs/ff3d/bin/python satv2/tests/test_model_forward.py
+~/.venvs/ff3d/bin/python satv2/tests/test_overfit.py
+```
+
+---
+
 ## Per-Dataset Workspace
 
 Every master you open gets its own sidecar folder, so a dataset keeps its editing state in one place instead of scattering files next to the LAS:
@@ -189,12 +221,17 @@ PotreeEditor/
 ├── setup_ff3d_assets.bat       # Windows twin of the above
 ├── forestformer3d.version      # Pinned AI engine revision + fetch/override notes
 ├── run_potree_editor.bat       # One-click Windows launcher
-├── main.py                     # Entry point, renderer resolution, lifecycle
+├── main.py                     # Entry point, renderer resolution, lifecycle, --trunk-viewer
 ├── server.py                   # Local HTTP server with Range request & REST support
 ├── app_window.py               # PyQt6 MainWindow with Ribbon, WebEngine & Staged Edits Table
 ├── pointcloud_manager.py       # Header inspector, staging manager & streaming commit engine
 ├── ff3d_module.py              # Persistent ForestFormer3D worker (JSON-line stdio)
+├── crown_extractor.py          # Crown extraction algorithms + 2D map export
+├── reconstruction.py           # Trunk cylinder fitting (PCA + Kasa) — experimental
+├── trunk_flatten.py            # Density-grid trunk cross-section flattening — experimental
+├── trunk_viewer.py             # Standalone trunk-flatten debug viewer (:8190) — experimental
 ├── workspace.py                # Per-master sidecar workspace (<stem>.potreeedit/)
+├── satv2/                      # SegmentAnyTreeV2 reimplementation (experimental, see satv2/README.md)
 ├── requirements.txt            # Python dependencies
 ├── README.md                   # System documentation
 ├── potree/                     # Vendored renderer (own git clone; untracked)

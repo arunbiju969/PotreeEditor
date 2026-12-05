@@ -2508,6 +2508,124 @@ let treeOverlayPoints = null;
 let treeOverlayItc = null;
 let treeContextHidden = [];
 
+// --- Trunk reconstruction cylinder -----------------------------------------
+// A fitted trunk cylinder (from the Reconstruction tab) rendered in the same
+// absolute-coordinate scene as the tree overlay. Translucent so the trunk points
+// remain visible inside it; rim edges give a clear silhouette.
+let trunkCylinderMesh = null;
+
+window.clearTrunkCylinder = function () {
+    if (!trunkCylinderMesh) return;
+    if (viewer.scene && viewer.scene.scene) viewer.scene.scene.remove(trunkCylinderMesh);
+    trunkCylinderMesh.traverse(o => {
+        if (o.geometry) o.geometry.dispose();
+        if (o.material) o.material.dispose();
+    });
+    trunkCylinderMesh = null;
+};
+
+window.showTrunkCylinder = function (p) {
+    window.clearTrunkCylinder();
+    if (!p || !viewer.scene || !viewer.scene.scene) return;
+    const radius = Number(p.radius), height = Number(p.height);
+    if (!(radius > 0) || !(height > 0)) return;
+    const center = new THREE.Vector3(Number(p.center[0]), Number(p.center[1]), Number(p.center[2]));
+    const axis = new THREE.Vector3(Number(p.axis[0]), Number(p.axis[1]), Number(p.axis[2]));
+    if (axis.lengthSq() < 1e-12) return;
+    axis.normalize();
+
+    const geom = new THREE.CylinderGeometry(radius, radius, height, 48, 1, false);
+    const mat = new THREE.MeshBasicMaterial({
+        color: 0x38bdf8, transparent: true, opacity: 0.20,
+        depthWrite: false, side: THREE.DoubleSide
+    });
+    const mesh = new THREE.Mesh(geom, mat);
+    // three.js cylinders are Y-axis aligned; rotate onto the fitted trunk axis.
+    mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), axis);
+    mesh.position.copy(center);
+    mesh.renderOrder = 9;
+    mesh.frustumCulled = false;
+
+    // Rim edges (top/bottom circles) for a crisp outline without full triangulation.
+    const edges = new THREE.LineSegments(
+        new THREE.EdgesGeometry(geom, 30),
+        new THREE.LineBasicMaterial({ color: 0x7dd3fc, transparent: true, opacity: 0.85, depthWrite: false })
+    );
+    edges.renderOrder = 10;
+    mesh.add(edges);
+
+    viewer.scene.scene.add(mesh);
+    trunkCylinderMesh = mesh;
+};
+
+// --- Per-slab fitted circles (trunk cross-sections at 1 m bands) --------------
+// One ring per slab, oriented on the trunk axis, colored by radius so the taper
+// up the stem is visible. Circles are added to the same absolute-coordinate
+// scene as the trunk cylinder and tree overlay.
+let trunkCircleGroup = null;
+
+window.clearTrunkCircles = function () {
+    if (!trunkCircleGroup) return;
+    if (viewer.scene && viewer.scene.scene) viewer.scene.scene.remove(trunkCircleGroup);
+    trunkCircleGroup.traverse(o => {
+        if (o.geometry) o.geometry.dispose();
+        if (o.material) o.material.dispose();
+    });
+    trunkCircleGroup = null;
+};
+
+window.showTrunkCircles = function (bands, axisArr) {
+    window.clearTrunkCircles();
+    if (!bands || !bands.length || !viewer.scene || !viewer.scene.scene) return;
+    const axis = axisArr && axisArr.length === 3
+        ? new THREE.Vector3(axisArr[0], axisArr[1], axisArr[2]).normalize()
+        : new THREE.Vector3(0, 0, 1);
+    const group = new THREE.Group();
+    const radii = bands.filter(b => b.circle_world && b.circle_world.radius > 0)
+                       .map(b => b.circle_world.radius);
+    const rMin = radii.length ? Math.min(...radii) : 0.1;
+    const rMax = radii.length ? Math.max(...radii) : 1.0;
+    for (const b of bands) {
+        const cw = b.circle_world;
+        if (!cw || !(cw.radius > 0)) continue;
+        const r = cw.radius;
+        const t = rMax > rMin ? (r - rMin) / (rMax - rMin) : 0.5;
+        // cold (cyan) = narrow base, hot (orange) = wide crown;
+        // side-branch slabs overridden to magenta so they stand out.
+        const color = b.branch
+            ? new THREE.Color(0xff00ff)
+            : new THREE.Color().setHSL(0.55 - 0.55 * t, 0.9, 0.55);
+        // Rings only: the tree's points are already shown by the Forestry overlay.
+        const ringGeom = new THREE.TorusBufferGeometry(r, 0.015, 8, 48);
+        const ring = new THREE.Mesh(ringGeom, new THREE.MeshBasicMaterial({
+            color, transparent: true, opacity: 0.9, depthWrite: false
+        }));
+        // Torus lies in the XY plane (facing +Z); orient its normal onto the trunk axis.
+        ring.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), axis);
+        ring.position.set(cw.center[0], cw.center[1], cw.center[2]);
+        ring.renderOrder = 11;
+        ring.frustumCulled = false;
+        group.add(ring);
+
+        // Side-branch arrow: point from the bole toward where the branch leads.
+        if (b.branch && b.branch_dir) {
+            const dir = new THREE.Vector3(b.branch_dir[0], b.branch_dir[1], b.branch_dir[2]);
+            if (dir.lengthSq() > 1e-8) {
+                dir.normalize();
+                const len = Math.min(2.5, Math.max(0.6, (b.lateral || 0.5) * 1.5));
+                const arrow = new THREE.ArrowHelper(
+                    dir, new THREE.Vector3(cw.center[0], cw.center[1], cw.center[2]),
+                    len, 0xff00ff, len * 0.25, len * 0.12);
+                arrow.renderOrder = 12;
+                arrow.frustumCulled = false;
+                group.add(arrow);
+            }
+        }
+    }
+    viewer.scene.scene.add(group);
+    trunkCircleGroup = group;
+};
+
 // Open: dim the world to just the tree. Close: bring the context back.
 function hideTreeContext() {
     showTreeContext();
@@ -3575,6 +3693,8 @@ window.showMainCloudContext = function () {
     if (treeOverlayPoints) {
         treeOverlayPoints.visible = false;
     }
+    if (window.clearTrunkCylinder) window.clearTrunkCylinder();
+    if (window.clearTrunkCircles) window.clearTrunkCircles();
     if (pickedPointMarker) pickedPointMarker.visible = true;
     updateStandFilterHud();
     showTreeContext();
@@ -3870,6 +3990,9 @@ window.viewTreeById = async function (itcValue, hintX, hintY, radius, neighborMo
             treeOverlayPoints.material.dispose();
             treeOverlayPoints = null;
         }
+        // A new tree invalidates any previously fitted trunk cylinder + circles.
+        if (window.clearTrunkCylinder) window.clearTrunkCylinder();
+        if (window.clearTrunkCircles) window.clearTrunkCircles();
 
         const geom = new THREE.BufferGeometry();
         geom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(count * 3), 3));

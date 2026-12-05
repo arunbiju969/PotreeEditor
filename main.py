@@ -153,6 +153,21 @@ def main():
     )
     server.start()
 
+    # Standalone debug viewer for the trunk-flatten reconstruction step
+    # (http://127.0.0.1:8190). Opt-in via --trunk-viewer [--las <cloud.laz/las>].
+    trunk_viewer = None
+    if "--trunk-viewer" in sys.argv:
+        from trunk_viewer import TrunkViewerServer
+        las_arg = None
+        if "--las" in sys.argv:
+            i = sys.argv.index("--las")
+            if i + 1 < len(sys.argv):
+                las_arg = sys.argv[i + 1]
+                sys.argv = sys.argv[:i] + sys.argv[i + 2:]
+        trunk_viewer = TrunkViewerServer(manager=manager, las_path=las_arg, port=8190)
+        trunk_viewer.start()
+        sys.argv = [a for a in sys.argv if a != "--trunk-viewer"]
+
     # Launch PyQt6 Application
     _configure_linux_platform_theme()
     app = QApplication(sys.argv)
@@ -168,6 +183,8 @@ def main():
     exit_code = app.exec()
 
     # Clean shutdown
+    if trunk_viewer is not None:
+        trunk_viewer.stop()
     server.stop()
     sys.exit(exit_code)
 
