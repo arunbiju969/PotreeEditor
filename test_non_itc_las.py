@@ -11,6 +11,10 @@ import numpy as np
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 from PyQt6.QtWidgets import QApplication
+# QtWebEngineWidgets must be imported BEFORE any QApplication exists
+# (app_window imports it transitively; creating QApplication first makes
+# the later import raise ImportError).
+from PyQt6.QtWebEngineWidgets import QWebEngineView  # noqa: F401
 
 app = QApplication.instance()
 if not app:
@@ -52,7 +56,19 @@ class TestNonItcPointCloudManager(unittest.TestCase):
         self.mgr = PointCloudManager()
 
     def tearDown(self):
-        self._tmp.cleanup()
+        # Wait out any background indexing chain before removing the temp dir:
+        # a daemon thread writing sidecar files mid-rmtree causes
+        # "Directory not empty" cleanup races.
+        import shutil
+        import time
+        deadline = time.time() + 15
+        while getattr(self.mgr, "_indexing_active_path", None) and time.time() < deadline:
+            time.sleep(0.1)
+        for _ in range(5):
+            shutil.rmtree(self._tmp.name, ignore_errors=True)
+            if not os.path.exists(self._tmp.name):
+                break
+            time.sleep(0.2)
 
     def test_header_chunk_index_and_in_memory_without_itc(self):
         """PointCloudManager handles LAS files without ITC across header, chunk index, and RAM."""
@@ -103,7 +119,19 @@ class TestNonItcMainWindow(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.win.close()
-        cls._tmp.cleanup()
+        # The background indexing chain (chunk scan -> tree scan) may still be
+        # writing sidecar files; joining it first prevents rmtree races where
+        # a daemon thread re-creates a file mid-delete ("Directory not empty").
+        import shutil
+        import time
+        deadline = time.time() + 15
+        while getattr(cls.mgr, "_indexing_active_path", None) and time.time() < deadline:
+            time.sleep(0.1)
+        for _ in range(5):
+            shutil.rmtree(cls._tmp.name, ignore_errors=True)
+            if not os.path.exists(cls._tmp.name):
+                break
+            time.sleep(0.2)
 
     def setUp(self):
         self.js_calls = []

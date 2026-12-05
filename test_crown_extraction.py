@@ -13,6 +13,10 @@ import numpy as np
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 from PyQt6.QtWidgets import QApplication
+# QtWebEngineWidgets must be imported BEFORE any QApplication exists
+# (app_window imports it transitively; creating QApplication first makes
+# the later import raise ImportError).
+from PyQt6.QtWebEngineWidgets import QWebEngineView  # noqa: F401
 
 app = QApplication.instance()
 if not app:
@@ -309,7 +313,11 @@ class TestCrownRibbonIntegration(unittest.TestCase):
         self.assertTrue(any("window.loadCrownPolygonsFromServer()" in c for c in self.js_calls))
 
         # HTTP endpoint /api/crowns returns the stored polygons
-        with urllib.request.urlopen(f"http://127.0.0.1:{self.srv.port}/api/crowns") as resp:
+        # (token-gated since the 2026-12-04 bridge lockdown)
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.srv.port}/api/crowns",
+            headers={"X-PotreeEdit-Token": self.srv.auth_token})
+        with urllib.request.urlopen(req) as resp:
             self.assertEqual(resp.status, 200)
             api_data = json.loads(resp.read().decode("utf-8"))
         self.assertEqual(len(api_data["crowns"]), 2)
