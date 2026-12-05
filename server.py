@@ -21,6 +21,9 @@ from typing import Optional, Dict, Any, Callable, List, Union
 from urllib.parse import urlparse, unquote
 
 from pointcloud_manager import PointCloudManager
+from applog import get_logger
+
+_log = get_logger(__name__)
 
 # Largest POST body accepted (JSON control messages; polygon point lists for
 # very large lasso selections can reach a few MB).
@@ -49,7 +52,7 @@ class HybridRequestHandler(BaseHTTPRequestHandler):
             try:
                 self.on_event_callback(event_name, data)
             except Exception as e:
-                print(f"[HybridRequestHandler] Error in event dispatch: {e}")
+                _log.error(f"Error in event dispatch: {e}")
 
     def log_message(self, format, *args):
         # Suppress routine GET logging to keep terminal output clean
@@ -134,7 +137,7 @@ class HybridRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
         except Exception as e:
-            print(f"[HybridRequestHandler] GET error on {self.path}: {e}")
+            _log.error(f"GET error on {self.path}: {e}")
             try:
                 self._send_json({"error": "internal server error", "detail": str(e)}, 500)
             except Exception:
@@ -248,7 +251,7 @@ class HybridRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
         except Exception as e:
-            print(f"[HybridRequestHandler] POST error on {self.path}: {e}")
+            _log.error(f"POST error on {self.path}: {e}")
             try:
                 self._send_json({"error": "internal server error", "detail": str(e)}, 500)
             except Exception:
@@ -973,7 +976,7 @@ class HybridServer:
             try:
                 cb(event_name, data)
             except Exception as e:
-                print(f"[HybridServer] Error in event callback: {e}")
+                _log.error(f"Error in event callback: {e}")
 
     def start(self):
         HybridRequestHandler.potree_root = self.potree_root
@@ -1003,12 +1006,12 @@ class HybridServer:
             f"http://localhost:{self.port}",
         }
 
-        print(f"[HybridServer] Started server at http://127.0.0.1:{self.port}/")
+        _log.info(f"Started server at http://127.0.0.1:{self.port}/")
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()
 
     def stop(self):
         if self.httpd:
-            print("[HybridServer] Stopping server...")
+            _log.info("Stopping server...")
             self.httpd.shutdown()
             self.httpd.server_close()

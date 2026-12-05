@@ -1,0 +1,10 @@
+# Experimental SegmentAnyTreeV2 (satv2/) — EXTERNAL environment only.
+# These live in the CUDA interpreter (~/.venvs/ff3d on Linux, conda env
+# `ff3d` on Windows), NOT in the app venv. The app itself never imports
+# satv2. Install with:  ~/.venvs/ff3d/bin/pip install -r requirements-satv2.txt
+#
+# Versions are those validated end-to-end (torch 2.7.1+cu128, RTX 5090 sm_120):
+torch>=2.7.1
+spconv-cu128 ; platform_machine == "x86_64"
+torch_scatter
+torch_cluster

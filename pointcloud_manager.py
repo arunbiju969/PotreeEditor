@@ -17,6 +17,9 @@ from typing import List, Tuple, Dict, Any, Optional, Callable
 import numpy as np
 import laspy
 from matplotlib.path import Path as MplPath
+from applog import get_logger
+
+_log = get_logger(__name__)
 
 
 def _synchronized(method):
@@ -112,7 +115,7 @@ class PointCloudManager:
             try:
                 cb(payload)
             except Exception as e:
-                print(f"[PointCloudManager] Error in indexing callback: {e}")
+                _log.error(f"Error in indexing callback: {e}")
 
     def get_indexing_status(self) -> Dict[str, Any]:
         """Return the current background indexing status."""
@@ -161,7 +164,7 @@ class PointCloudManager:
         if not os.path.exists(path):
             raise FileNotFoundError(f"File not found: {path}")
 
-        print(f"[PointCloudManager] Reading LAS header: {path}...")
+        _log.info(f"Reading LAS header: {path}...")
         with laspy.open(path) as reader:
             hdr = reader.header
             total_points = hdr.point_count
@@ -202,9 +205,9 @@ class PointCloudManager:
                 try:
                     with open(idx_file, "r") as f:
                         self._chunk_index = json.load(f)
-                    print(f"[PointCloudManager] Loaded chunk index with {len(self._chunk_index)} chunks.")
+                    _log.info(f"Loaded chunk index with {len(self._chunk_index)} chunks.")
                 except Exception as e:
-                    print(f"[PointCloudManager] Error loading chunk index: {e}")
+                    _log.error(f"Error loading chunk index: {e}")
                     self._chunk_index = None
             else:
                 self._chunk_index = None
@@ -215,9 +218,9 @@ class PointCloudManager:
                 try:
                     with open(tree_idx_file, "r") as f:
                         self._tree_index = {int(k): v for k, v in json.load(f).items()}
-                    print(f"[PointCloudManager] Loaded exact tree index with {len(self._tree_index):,} trees.")
+                    _log.info(f"Loaded exact tree index with {len(self._tree_index):,} trees.")
                 except Exception as e:
-                    print(f"[PointCloudManager] Error loading tree index: {e}")
+                    _log.error(f"Error loading tree index: {e}")
                     self._tree_index = None
             else:
                 self._tree_index = None
@@ -230,7 +233,7 @@ class PointCloudManager:
             # starting a second one; only a path change cancels/retires it.
             same_file = self._indexing_active_path == os.path.abspath(path)
             if self._chunk_index is None and same_file:
-                print("[PointCloudManager] Reusing the background index scan already running for this file.")
+                _log.info("Reusing the background index scan already running for this file.")
                 # Keep the pill/status truthful for this second load: the scan is
                 # still running, it just was not restarted.
                 self._notify_indexing(
@@ -284,7 +287,7 @@ class PointCloudManager:
                     target=self._build_tree_index_in_background, args=(path,), daemon=True)
                 self._indexing_thread.start()
 
-            print(f"[PointCloudManager] Header read complete: {total_points:,} points. Has ITC: {has_itc}.")
+            _log.info(f"Header read complete: {total_points:,} points. Has ITC: {has_itc}.")
             return info
 
     def _build_chunk_index_in_background(self, path: str):
@@ -309,7 +312,7 @@ class PointCloudManager:
 
                 for i, chunk in enumerate(r.chunk_iterator(chunk_size)):
                     if self.las_path != path:
-                        print(f"[PointCloudManager] Background indexing cancelled for {path} (active cloud changed)")
+                        _log.warning(f"Background indexing cancelled for {path} (active cloud changed)")
                         return
                     pt_off = i * chunk_size
                     cx_arr = np.asarray(chunk.x, dtype=np.float64)
@@ -349,9 +352,9 @@ class PointCloudManager:
                 try:
                     with open(path + ".chunk_idx.json", "w") as f:
                         json.dump(chunks, f, indent=2)
-                    print(f"[PointCloudManager] Built spatial chunk index ({len(chunks)} chunks).")
+                    _log.info(f"Built spatial chunk index ({len(chunks)} chunks).")
                 except Exception as e:
-                    print(f"[PointCloudManager] Error saving chunk index: {e}")
+                    _log.error(f"Error saving chunk index: {e}")
 
                 if itc_name:
                     # Same file stays "active": the chain continues as the
@@ -371,7 +374,7 @@ class PointCloudManager:
             self._is_indexing = False
             self._indexing_stage = "error"
             self._notify_indexing("error", stage="error", error=str(e), msg=f"Background indexing warning: {e}")
-            print(f"[PointCloudManager] Background chunk index building exception: {e}")
+            _log.error(f"Background chunk index building exception: {e}")
         finally:
             # A chain that ended without handing over to the tree scan still has
             # to release the claim, or a later re-open would think it is running
@@ -413,7 +416,7 @@ class PointCloudManager:
                     return
                 for idx, c in enumerate(self._chunk_index):
                     if self.las_path != path:
-                        print(f"[PointCloudManager] Background tree indexing aborted for {path} (active cloud changed)")
+                        _log.warning(f"Background tree indexing aborted for {path} (active cloud changed)")
                         return
                     r.seek(c["point_offset"])
                     pts = r.read_points(c["count"])
@@ -450,7 +453,7 @@ class PointCloudManager:
                 self._tree_cache.clear()
             self._is_indexing = False
             self._indexing_stage = "ready"
-            print(f"[PointCloudManager] Finished background tree index build: {len(tree_to_chunks):,} trees saved to {out_file}")
+            _log.info(f"Finished background tree index build: {len(tree_to_chunks):,} trees saved to {out_file}")
             self._notify_indexing(
                 "completed",
                 stage="done",
@@ -462,7 +465,7 @@ class PointCloudManager:
             self._is_indexing = False
             self._indexing_stage = "error"
             self._notify_indexing("error", stage="error", error=str(e), msg=f"Background tree index build warning: {e}")
-            print(f"[PointCloudManager] Background tree index build failed: {e}")
+            _log.error(f"Background tree index build failed: {e}")
 
     def prefetch_tree(self, itc_value: int, x: Optional[float] = None, y: Optional[float] = None):
         """Pre-warm tree cache in a background thread so queries return instantaneously.
@@ -503,7 +506,7 @@ class PointCloudManager:
         if not os.path.exists(path):
             raise FileNotFoundError(f"File not found: {path}")
 
-        print(f"[PointCloudManager] Reading LAS file into RAM: {path}...")
+        _log.info(f"Reading LAS file into RAM: {path}...")
         prev_abs = os.path.abspath(self.las_path) if self.las_path else None
         if prev_abs != os.path.abspath(path):
             self.crown_polygons = None
@@ -553,7 +556,7 @@ class PointCloudManager:
             trees=len(unique_itc),
             msg=f"In-memory cloud ready: {len(unique_itc):,} trees ({total_points:,} points)."
         )
-        print(f"[PointCloudManager] Loaded {total_points:,} points. Has ITC: {has_itc}. Classes: {unique_classes}")
+        _log.info(f"Loaded {total_points:,} points. Has ITC: {has_itc}. Classes: {unique_classes}")
         return info
 
     def _ensure_itc_dimension(self, default_val: int = 0):
@@ -565,7 +568,7 @@ class PointCloudManager:
         if "itc" in extra_dims:
             return
 
-        print("[PointCloudManager] Adding 'itc' extra dimension to LAS file...")
+        _log.info("Adding 'itc' extra dimension to LAS file...")
         self.las_data.add_extra_dim(laspy.ExtraBytesParams(name="itc", type=np.int32))
         self.las_data.itc[:] = default_val
 
@@ -650,7 +653,7 @@ class PointCloudManager:
 
         self.staged_edits.append(edit)
         self.has_unsaved_changes = True
-        print(f"[PointCloudManager] Staged edit added: {edit['id']} -> {edit['label']} ({action})")
+        _log.info(f"Staged edit added: {edit['id']} -> {edit['label']} ({action})")
         return edit
 
     @_synchronized
@@ -661,7 +664,7 @@ class PointCloudManager:
         found = len(self.staged_edits) < orig_len
         self.has_unsaved_changes = bool(self.staged_edits)
         if found:
-            print(f"[PointCloudManager] Staged edit removed: {edit_id}")
+            _log.info(f"Staged edit removed: {edit_id}")
         return found
 
     @_synchronized
@@ -669,7 +672,7 @@ class PointCloudManager:
         """Clear all active staged edits."""
         self.staged_edits.clear()
         self.has_unsaved_changes = False
-        print("[PointCloudManager] All staged edits cleared.")
+        _log.info("All staged edits cleared.")
 
     @_synchronized
     def get_staged_edits(self) -> List[Dict[str, Any]]:
@@ -724,7 +727,7 @@ class PointCloudManager:
         try:
             t_start = time.time()
             os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-            print(f"[PointCloudManager] Committing {len(edits)} staged edits to: {output_path}...")
+            _log.info(f"Committing {len(edits)} staged edits to: {output_path}...")
 
             with laspy.open(input_path) as reader:
                 src_hdr = reader.header
@@ -971,8 +974,8 @@ class PointCloudManager:
                 f" Skipped {len(skipped_edits)} non-compilable edit(s) — kept staged: "
                 + ", ".join(f"{s['edit_id']} ({s['reason']})" for s in skipped_edits) + "."
             ) if skipped_edits else ""
-            print(
-                f"[PointCloudManager] Commit finished in {elapsed:.2f}s. "
+            _log.info(
+                f"Commit finished in {elapsed:.2f}s. "
                 f"Points processed: {processed_points:,}. Points modified: {total_modified:,}."
                 f" Committed {len(committed)}/{len(edits)} edits.{skipped_msg}"
             )
@@ -1002,7 +1005,7 @@ class PointCloudManager:
         from potree2_patch import Potree2Cloud
         cloud = Potree2Cloud(Path(octree_dir))
         res = cloud.patch_edits(edits)
-        print(f"[PointCloudManager] Successfully patched Potree octree {octree_dir}: {res}")
+        _log.info(f"Successfully patched Potree octree {octree_dir}: {res}")
         return res
 
     def revert_potree_octree(self, octree_dir: str, edit: Dict[str, Any]) -> Dict[str, Any]:
@@ -1011,7 +1014,7 @@ class PointCloudManager:
         from potree2_patch import Potree2Cloud
         cloud = Potree2Cloud(Path(octree_dir))
         res = cloud.revert_edit(edit)
-        print(f"[PointCloudManager] Successfully reverted edit in Potree octree {octree_dir}: {res}")
+        _log.info(f"Successfully reverted edit in Potree octree {octree_dir}: {res}")
         return res
 
     # -------------------------------------------------------------------------
@@ -1281,9 +1284,9 @@ class PointCloudManager:
         try:
             active_edits = s.get_all_active_tree_edits()
             self._tree_edits_index.update(active_edits)
-            print(f"[PointCloudManager] Synced {len(active_edits)} tree edit routes from database.")
+            _log.info(f"Synced {len(active_edits)} tree edit routes from database.")
         except Exception as e:
-            print(f"[PointCloudManager] Error syncing tree edits from database: {e}")
+            _log.error(f"Error syncing tree edits from database: {e}")
 
     def register_tree_edit(self, itc_id: int, parent_itc: int, cluster_idx: int,
                            edit_id: int, las_path: str, point_count: int,
@@ -1613,7 +1616,7 @@ class PointCloudManager:
                         "isClass": False
                     })
             except Exception as e:
-                print(f"[PointCloudManager] Warning computing tree summary: {e}")
+                _log.warning(f"Warning computing tree summary: {e}")
         elif has_cls:
             try:
                 cls_arr = np.asarray(self.las_data.classification)
@@ -1627,7 +1630,7 @@ class PointCloudManager:
                         "isClass": True
                     })
             except Exception as e:
-                print(f"[PointCloudManager] Warning computing class summary: {e}")
+                _log.warning(f"Warning computing class summary: {e}")
 
         if len(trees_summary) > 5000:
             trees_summary = trees_summary[:5000]
@@ -2317,7 +2320,7 @@ class PointCloudManager:
             if hasattr(out.header, "evlrs") and out.header.evlrs:
                 out.header.evlrs = [v for v in out.header.evlrs if getattr(v, "user_id", "") != "copc"]
             out.write(output_path)
-            print(f"[PointCloudManager] Extracted {len(out):,} full-cloud points -> {output_path}")
+            _log.info(f"Extracted {len(out):,} full-cloud points -> {output_path}")
             return len(out)
 
         res = self.get_tree_points(itc_value, x=x, y=y, radius=radius,
@@ -2393,7 +2396,7 @@ class PointCloudManager:
                 pass
 
         os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-        print(f"[PointCloudManager] Extracting tree #{res.get('itc')} stand -> {output_path}...")
+        _log.info(f"Extracting tree #{res.get('itc')} stand -> {output_path}...")
         if output_path.lower().endswith(".copc.laz"):
             # COPC = LAZ 1.4 + octree index VLRs; attributes are untouched, so
             # this is the same lossless point data, ready for streaming viewers
@@ -2420,7 +2423,7 @@ class PointCloudManager:
             raise ValueError("No point cloud loaded to save.")
 
         os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-        print(f"[PointCloudManager] Writing updated LAS/LAZ to: {output_path}...")
+        _log.info(f"Writing updated LAS/LAZ to: {output_path}...")
 
         if hasattr(self.las_data.header, "vlrs") and self.las_data.header.vlrs:
             self.las_data.header.vlrs = [v for v in self.las_data.header.vlrs if getattr(v, "user_id", "") != "copc"]
@@ -2431,4 +2434,4 @@ class PointCloudManager:
 
         self.las_data.write(output_path)
         self.has_unsaved_changes = False
-        print("[PointCloudManager] Save complete.")
+        _log.info("Save complete.")

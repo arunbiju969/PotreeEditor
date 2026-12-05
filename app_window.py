@@ -37,6 +37,10 @@ from settings_store import SettingsStore
 from workspace import Workspace
 from conversion_dialog import ConversionDialog, find_potree_converter
 from reconstruction import fit_trunk_cylinder
+import theme
+from applog import get_logger
+
+_log = get_logger(__name__)
 
 
 def _fmt_duration(seconds: float) -> str:
@@ -406,7 +410,7 @@ class EditHistoryDialog(QDialog):
             "Below is the persistent log of all tree splits and octree edits recorded in <code>settings.db</code>.<br>"
             "You can review previous actions and revert any committed split in-place."
         )
-        lbl_desc.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        lbl_desc.setStyleSheet(theme.HINT)
         v.addWidget(lbl_desc)
 
         self.table = QTableWidget()
@@ -687,7 +691,7 @@ class MainWindow(QMainWindow):
         try:
             saved = ws.load_staged()
         except Exception as e:
-            print(f"[MainWindow] Could not read staged edits snapshot: {e}")
+            _log.error(f"Could not read staged edits snapshot: {e}")
             saved = []
         if saved:
             self.manager.clear_staged_edits()
@@ -734,7 +738,7 @@ class MainWindow(QMainWindow):
                         self.open_las_path(os.path.join(path, f), offer_conversion=False)
                         return
             except Exception as e:
-                print(f"[MainWindow] Error reading directory {path}: {e}")
+                _log.error(f"Error reading directory {path}: {e}")
         elif os.path.isfile(path):
             self.open_las_path(path, offer_conversion=False)
 
@@ -787,6 +791,8 @@ class MainWindow(QMainWindow):
         self.resize(1440, 920)
 
         # Build application menu bar (hidden in favor of top Ribbon Category Bar)
+        # The menu bar is hidden, but its QActions carry the app's keyboard
+        # shortcuts (Ctrl+O, Ctrl+S, Ctrl+Q, ...) — they stay active while hidden.
         self.init_menu_bar()
         self.menuBar().setVisible(False)
 
@@ -1308,7 +1314,7 @@ class MainWindow(QMainWindow):
 
         self.chk_autoscroll = QCheckBox("Auto-scroll")
         self.chk_autoscroll.setChecked(True)
-        self.chk_autoscroll.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.chk_autoscroll.setStyleSheet(theme.HINT)
 
         btn_expand = QPushButton("⤢")
         btn_expand.setToolTip("Expand console height")
@@ -2106,10 +2112,10 @@ class MainWindow(QMainWindow):
         g_quick.setColumnStretch(1, 1)
 
         lbl_c = QLabel("Color:")
-        lbl_c.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        lbl_c.setStyleSheet(theme.HINT)
         self.combo_layer_color = QComboBox()
         self.combo_layer_color.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.combo_layer_color.setStyleSheet("font-size: 11px; padding: 3px 6px;")
+        self.combo_layer_color.setStyleSheet(theme.BTN_TIGHT)
         self.combo_layer_color.addItem("RGBA (True Color)", "rgba")
         self.combo_layer_color.addItem("ASPRS Classification", "classification")
         self.combo_layer_color.addItem("Intensity", "intensity")
@@ -2119,7 +2125,7 @@ class MainWindow(QMainWindow):
         g_quick.addWidget(self.combo_layer_color, 0, 1)
 
         lbl_s = QLabel("Point Size:")
-        lbl_s.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        lbl_s.setStyleSheet(theme.HINT)
         self.slider_layer_size = QSlider(Qt.Orientation.Horizontal)
         self.slider_layer_size.setRange(1, 40)
         self.slider_layer_size.setValue(10)
@@ -2159,18 +2165,18 @@ class MainWindow(QMainWindow):
         v_tree.setSpacing(8)
 
         self.lbl_tree_view_status = QLabel("Ctrl+Click a tree point or enter Tree ID to view in full density.")
-        self.lbl_tree_view_status.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.lbl_tree_view_status.setStyleSheet(theme.HINT)
         self.lbl_tree_view_status.setWordWrap(True)
         v_tree.addWidget(self.lbl_tree_view_status)
 
         h_tree = QHBoxLayout()
         lbl_tvid = QLabel("Tree ID:")
-        lbl_tvid.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        lbl_tvid.setStyleSheet(theme.HINT)
         h_tree.addWidget(lbl_tvid)
         self.spin_tree_view = QSpinBox()
         self.spin_tree_view.setRange(1, 999999)
         self.spin_tree_view.setValue(self.spin_ai_tree.value() if hasattr(self, "spin_ai_tree") else 1)
-        self.spin_tree_view.setStyleSheet("font-size: 11px; padding: 3px 6px;")
+        self.spin_tree_view.setStyleSheet(theme.BTN_TIGHT)
         self.spin_tree_view.setCursor(Qt.CursorShape.PointingHandCursor)
         self.spin_tree_view.valueChanged.connect(self._on_tree_spin_changed)
         h_tree.addWidget(self.spin_tree_view)
@@ -2180,10 +2186,10 @@ class MainWindow(QMainWindow):
         # Tree-specific Color By Option
         h_tree_color = QHBoxLayout()
         lbl_tree_color = QLabel("Color by:")
-        lbl_tree_color.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        lbl_tree_color.setStyleSheet(theme.HINT)
         h_tree_color.addWidget(lbl_tree_color)
         self.combo_tree_color = QComboBox()
-        self.combo_tree_color.setStyleSheet("font-size: 11px; padding: 3px 6px;")
+        self.combo_tree_color.setStyleSheet(theme.BTN_TIGHT)
         self.combo_tree_color.setCursor(Qt.CursorShape.PointingHandCursor)
         self.combo_tree_color.addItem("Match Main Layer (Auto)", "auto")
         self.combo_tree_color.addItem("RGB / True Color", "rgba")
@@ -2200,7 +2206,7 @@ class MainWindow(QMainWindow):
         # Tree-specific Point Size Option
         h_tree_size = QHBoxLayout()
         lbl_tsize = QLabel("Point Size:")
-        lbl_tsize.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        lbl_tsize.setStyleSheet(theme.HINT)
         h_tree_size.addWidget(lbl_tsize)
         self.slider_tree_size = QSlider(Qt.Orientation.Horizontal)
         self.slider_tree_size.setRange(1, 40)
@@ -2220,7 +2226,7 @@ class MainWindow(QMainWindow):
         # Tree Neighbor Options
         h_neighbors = QHBoxLayout()
         self.chk_tree_neighbors = QCheckBox("Include Neighbors")
-        self.chk_tree_neighbors.setStyleSheet("color: #e2e8f0; font-size: 11px; font-weight: 600;")
+        self.chk_tree_neighbors.setStyleSheet(theme.TEXT_BOLD)
         self.chk_tree_neighbors.setCursor(Qt.CursorShape.PointingHandCursor)
         if hasattr(self, "chk_ai_neighbors"):
             self.chk_tree_neighbors.setChecked(self.chk_ai_neighbors.isChecked())
@@ -2228,7 +2234,7 @@ class MainWindow(QMainWindow):
         h_neighbors.addWidget(self.chk_tree_neighbors)
 
         lbl_radius = QLabel("Radius:")
-        lbl_radius.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        lbl_radius.setStyleSheet(theme.HINT)
         h_neighbors.addWidget(lbl_radius)
 
         self.spin_tree_radius = QDoubleSpinBox()
@@ -2256,11 +2262,11 @@ class MainWindow(QMainWindow):
 
         h_nmode = QHBoxLayout()
         lbl_nmode = QLabel("Stand Mode:")
-        lbl_nmode.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        lbl_nmode.setStyleSheet(theme.HINT)
         h_nmode.addWidget(lbl_nmode)
 
         self.combo_neighbor_mode = QComboBox()
-        self.combo_neighbor_mode.setStyleSheet("font-size: 11px; padding: 3px 6px;")
+        self.combo_neighbor_mode.setStyleSheet(theme.BTN_TIGHT)
         # First entry is the default stand mode: the whole stand cylinder under
         # Include Neighbors (canopy + ground) gives ForestFormer3D full context.
         self.combo_neighbor_mode.addItem("All Stand Points (Canopy + Ground) (Recommended)", "all")
@@ -2276,12 +2282,12 @@ class MainWindow(QMainWindow):
         # On by default so the ground plane comes with the stand; ForestFormer3D
         # separates ground from trunks more reliably when it is present.
         self.chk_tree_ground.setChecked(True)
-        self.chk_tree_ground.setStyleSheet("color: #e2e8f0; font-size: 11px; font-weight: 600;")
+        self.chk_tree_ground.setStyleSheet(theme.TEXT_BOLD)
         self.chk_tree_ground.setCursor(Qt.CursorShape.PointingHandCursor)
         h_ground.addWidget(self.chk_tree_ground)
 
         lbl_grad = QLabel("Radius:")
-        lbl_grad.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        lbl_grad.setStyleSheet(theme.HINT)
         h_ground.addWidget(lbl_grad)
 
         self.spin_tree_ground = QDoubleSpinBox()
@@ -2302,7 +2308,7 @@ class MainWindow(QMainWindow):
         h_tools = QHBoxLayout()
         self.chk_tree_bbox = QCheckBox("Bounding Box")
         self.chk_tree_bbox.setChecked(True)
-        self.chk_tree_bbox.setStyleSheet("color: #e2e8f0; font-size: 11px; font-weight: 600;")
+        self.chk_tree_bbox.setStyleSheet(theme.TEXT_BOLD)
         self.chk_tree_bbox.setCursor(Qt.CursorShape.PointingHandCursor)
         self.chk_tree_bbox.toggled.connect(
             lambda on: self._run_js(f"if (window.setTreeBBox) window.setTreeBBox({'true' if on else 'false'});"))
@@ -2340,7 +2346,7 @@ class MainWindow(QMainWindow):
 
         self.btn_view_all_points = QPushButton("View Entire Cloud (All Points)")
         self.btn_view_all_points.setObjectName("btnPrimary")
-        self.btn_view_all_points.setStyleSheet("padding: 5px 10px; font-size: 11px; font-weight: 600;")
+        self.btn_view_all_points.setStyleSheet(theme.BTN_PRIMARY)
         self.btn_view_all_points.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_view_all_points.setToolTip(
             "Stream and render all points of the current cloud directly into the 3D viewport\n"
@@ -2351,7 +2357,7 @@ class MainWindow(QMainWindow):
 
         btn_view_tree = QPushButton("View Tree (All Points)")
         btn_view_tree.setObjectName("btnSuccess")
-        btn_view_tree.setStyleSheet("padding: 5px 10px; font-size: 11px; font-weight: 600;")
+        btn_view_tree.setStyleSheet(theme.BTN_PRIMARY)
         btn_view_tree.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_view_tree.clicked.connect(self.view_tree_action)
         self.btn_view_tree = btn_view_tree
@@ -2362,7 +2368,7 @@ class MainWindow(QMainWindow):
         # typing IDs or picking each crown in 3D.
         self.btn_next_tree = QPushButton("Next Tree")
         self.btn_next_tree.setObjectName("btnSecondary")
-        self.btn_next_tree.setStyleSheet("padding: 5px 10px; font-size: 11px; font-weight: 600;")
+        self.btn_next_tree.setStyleSheet(theme.BTN_PRIMARY)
         self.btn_next_tree.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_next_tree.setToolTip(
             "Advance the Tree ID to the next tree in the cloud and view it\n"
@@ -2374,7 +2380,7 @@ class MainWindow(QMainWindow):
         # (extracted straight from the master file, honoring the stand filter)
         self.btn_extract_tree = QPushButton("Extract View as COPC / LAS / LAZ...")
         self.btn_extract_tree.setObjectName("btnSecondary")
-        self.btn_extract_tree.setStyleSheet("padding: 5px 10px; font-size: 11px;")
+        self.btn_extract_tree.setStyleSheet(theme.BTN)
         self.btn_extract_tree.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_extract_tree.setEnabled(False)
         self.btn_extract_tree.clicked.connect(self.extract_tree_view_action)
@@ -2382,7 +2388,7 @@ class MainWindow(QMainWindow):
 
         btn_close_tree = QPushButton("Close Tree View")
         btn_close_tree.setObjectName("btnSecondary")
-        btn_close_tree.setStyleSheet("padding: 5px 10px; font-size: 11px;")
+        btn_close_tree.setStyleSheet(theme.BTN)
         btn_close_tree.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_close_tree.clicked.connect(self.close_tree_view_action)
         v_tree.addWidget(btn_close_tree)
@@ -2402,29 +2408,29 @@ class MainWindow(QMainWindow):
         v_edit.addWidget(self.lbl_sel_count)
 
         self.lbl_sel_classes = QLabel("Classes: -")
-        self.lbl_sel_classes.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.lbl_sel_classes.setStyleSheet(theme.HINT)
         v_edit.addWidget(self.lbl_sel_classes)
 
         self.lbl_sel_itc = QLabel("ITC IDs: -")
-        self.lbl_sel_itc.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.lbl_sel_itc.setStyleSheet(theme.HINT)
         v_edit.addWidget(self.lbl_sel_itc)
 
         # Action: Assign Tree ID (ITC)
         h_itc = QHBoxLayout()
         lbl_itc = QLabel("Tree ID:")
-        lbl_itc.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        lbl_itc.setStyleSheet(theme.HINT)
         h_itc.addWidget(lbl_itc)
         self.spin_itc = QSpinBox()
         self.spin_itc.setRange(1, 999999)
         self.spin_itc.setValue(1)
-        self.spin_itc.setStyleSheet("font-size: 11px; padding: 3px 6px;")
+        self.spin_itc.setStyleSheet(theme.BTN_TIGHT)
         self.spin_itc.setCursor(Qt.CursorShape.PointingHandCursor)
         h_itc.addWidget(self.spin_itc)
         h_itc.addStretch()
         v_edit.addLayout(h_itc)
 
         btn_assign_itc = QPushButton("Stage Tree ID to Polygon")
-        btn_assign_itc.setStyleSheet("padding: 5px 10px; font-size: 11px;")
+        btn_assign_itc.setStyleSheet(theme.BTN)
         btn_assign_itc.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_assign_itc.clicked.connect(self.apply_assign_itc)
         v_edit.addWidget(btn_assign_itc)
@@ -2432,7 +2438,7 @@ class MainWindow(QMainWindow):
         # Action: Mark as Noise
         btn_noise = QPushButton("Stage Selection as Noise (Class 7)")
         btn_noise.setObjectName("btnDanger")
-        btn_noise.setStyleSheet("padding: 5px 10px; font-size: 11px;")
+        btn_noise.setStyleSheet(theme.BTN)
         btn_noise.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_noise.clicked.connect(self.apply_mark_noise)
         v_edit.addWidget(btn_noise)
@@ -2440,10 +2446,10 @@ class MainWindow(QMainWindow):
         # Action: Set Classification
         h_cls = QHBoxLayout()
         lbl_cls = QLabel("ASPRS Class:")
-        lbl_cls.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        lbl_cls.setStyleSheet(theme.HINT)
         h_cls.addWidget(lbl_cls)
         self.combo_class = QComboBox()
-        self.combo_class.setStyleSheet("font-size: 11px; padding: 3px 6px;")
+        self.combo_class.setStyleSheet(theme.BTN_TIGHT)
         self.combo_class.setCursor(Qt.CursorShape.PointingHandCursor)
         self.combo_class.addItem("0: Unclassified", 0)
         self.combo_class.addItem("1: Unassigned", 1)
@@ -2458,14 +2464,14 @@ class MainWindow(QMainWindow):
 
         btn_set_class = QPushButton("Stage Classification")
         btn_set_class.setObjectName("btnSecondary")
-        btn_set_class.setStyleSheet("padding: 5px 10px; font-size: 11px;")
+        btn_set_class.setStyleSheet(theme.BTN)
         btn_set_class.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_set_class.clicked.connect(self.apply_set_classification)
         v_edit.addWidget(btn_set_class)
 
         btn_clear = QPushButton("Clear Current Delineation")
         btn_clear.setObjectName("btnSecondary")
-        btn_clear.setStyleSheet("padding: 5px 10px; font-size: 11px;")
+        btn_clear.setStyleSheet(theme.BTN)
         btn_clear.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_clear.clicked.connect(self.clear_selection)
         v_edit.addWidget(btn_clear)
@@ -2498,14 +2504,14 @@ class MainWindow(QMainWindow):
         # Commit and Save to LAS/LAZ Button
         btn_commit = QPushButton("Commit & Save to LAS/LAZ...")
         btn_commit.setObjectName("btnSuccess")
-        btn_commit.setStyleSheet("padding: 5px 10px; font-size: 11px;")
+        btn_commit.setStyleSheet(theme.BTN)
         btn_commit.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_commit.clicked.connect(self.commit_staged_edits_action)
         v_staged.addWidget(btn_commit)
 
         btn_clear_staged = QPushButton("Clear All Staged Edits")
         btn_clear_staged.setObjectName("btnDanger")
-        btn_clear_staged.setStyleSheet("padding: 5px 10px; font-size: 11px;")
+        btn_clear_staged.setStyleSheet(theme.BTN)
         btn_clear_staged.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_clear_staged.clicked.connect(self.clear_all_staged_edits)
         v_staged.addWidget(btn_clear_staged)
@@ -2563,20 +2569,20 @@ class MainWindow(QMainWindow):
         info = QLabel(
             "Fit a right circular cylinder to the current tree's trunk (wood) points. "
             "View a tree in the Forestry tab, then fit to recover radius, height and axis.")
-        info.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        info.setStyleSheet(theme.HINT)
         info.setWordWrap(True)
         v.addWidget(info)
 
         self.btn_fit_trunk = QPushButton("Fit Trunk Cylinder")
         self.btn_fit_trunk.setObjectName("btnSuccess")
-        self.btn_fit_trunk.setStyleSheet("padding: 6px 10px; font-size: 11px; font-weight: 700;")
+        self.btn_fit_trunk.setStyleSheet(theme.BTN_WIDE)
         self.btn_fit_trunk.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_fit_trunk.clicked.connect(self._fit_trunk_cylinder_action)
         v.addWidget(self.btn_fit_trunk)
 
         slab_row = QHBoxLayout()
         slab_lbl = QLabel("Slab height (m):")
-        slab_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        slab_lbl.setStyleSheet(theme.HINT)
         self.spin_slab_height = QDoubleSpinBox()
         self.spin_slab_height.setRange(0.1, 20.0)
         self.spin_slab_height.setSingleStep(0.5)
@@ -2588,12 +2594,12 @@ class MainWindow(QMainWindow):
 
         rad_row = QHBoxLayout()
         rmin_lbl = QLabel("Radius min (m):")
-        rmin_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        rmin_lbl.setStyleSheet(theme.HINT)
         self.spin_rmin = QDoubleSpinBox()
         self.spin_rmin.setRange(0.0, 50.0); self.spin_rmin.setSingleStep(0.05)
         self.spin_rmin.setValue(0.0); self.spin_rmin.setDecimals(2)
         rmax_lbl = QLabel("max:")
-        rmax_lbl.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        rmax_lbl.setStyleSheet(theme.HINT)
         self.spin_rmax = QDoubleSpinBox()
         self.spin_rmax.setRange(0.0, 50.0); self.spin_rmax.setSingleStep(0.05)
         self.spin_rmax.setValue(0.0); self.spin_rmax.setDecimals(2)
@@ -2604,13 +2610,13 @@ class MainWindow(QMainWindow):
 
         self.btn_show_circles = QPushButton("Generate Circle Stack")
         self.btn_show_circles.setObjectName("btnSuccess")
-        self.btn_show_circles.setStyleSheet("padding: 6px 10px; font-size: 11px; font-weight: 700;")
+        self.btn_show_circles.setStyleSheet(theme.BTN_WIDE)
         self.btn_show_circles.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_show_circles.clicked.connect(self._show_circle_stack_action)
         v.addWidget(self.btn_show_circles)
 
         self.lbl_recon_status = QLabel("No fit yet.")
-        self.lbl_recon_status.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.lbl_recon_status.setStyleSheet(theme.HINT)
         self.lbl_recon_status.setWordWrap(True)
         v.addWidget(self.lbl_recon_status)
 
@@ -2628,7 +2634,7 @@ class MainWindow(QMainWindow):
         ]
         for i, (key, text) in enumerate(rows):
             k = QLabel(text)
-            k.setStyleSheet("color: #94a3b8; font-size: 11px;")
+            k.setStyleSheet(theme.HINT)
             val = QLabel("—")
             val.setStyleSheet("color: #f8fafc; font-size: 11px; font-weight: 600;")
             val.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -2754,7 +2760,7 @@ class MainWindow(QMainWindow):
         self.lbl_filter_panel_info = QLabel(
             "Turn Filter Mode on, then click trees in the 3D view to add or remove them "
             "from the selection. Use the Auto Review tab for the full tree list.")
-        self.lbl_filter_panel_info.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.lbl_filter_panel_info.setStyleSheet(theme.HINT)
         self.lbl_filter_panel_info.setWordWrap(True)
         v.addWidget(self.lbl_filter_panel_info)
 
@@ -2776,7 +2782,7 @@ class MainWindow(QMainWindow):
         h.addWidget(self.btn_review_filter)
 
         self.btn_review_reset = QPushButton("Reset")
-        self.btn_review_reset.setStyleSheet("padding: 5px 10px; font-size: 11px;")
+        self.btn_review_reset.setStyleSheet(theme.BTN)
         self.btn_review_reset.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_review_reset.clicked.connect(self._reset_tree_filter)
         h.addWidget(self.btn_review_reset)
@@ -2836,7 +2842,7 @@ class MainWindow(QMainWindow):
         v.addWidget(lbl_trees)
 
         self.lbl_stand_filter_info = QLabel("Filter Mode ON: click trees in 3D, or use checkboxes:")
-        self.lbl_stand_filter_info.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.lbl_stand_filter_info.setStyleSheet(theme.HINT)
         self.lbl_stand_filter_info.setWordWrap(True)
         v.addWidget(self.lbl_stand_filter_info)
 
@@ -2905,14 +2911,14 @@ class MainWindow(QMainWindow):
         v.addWidget(lbl_auto)
 
         self.lbl_auto_status = QLabel("Idle — press Start to step through every tree.")
-        self.lbl_auto_status.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self.lbl_auto_status.setStyleSheet(theme.HINT)
         self.lbl_auto_status.setWordWrap(True)
         v.addWidget(self.lbl_auto_status)
 
         h_delay = QHBoxLayout()
         h_delay.setSpacing(6)
         lbl_delay = QLabel("Delay:")
-        lbl_delay.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        lbl_delay.setStyleSheet(theme.HINT)
         h_delay.addWidget(lbl_delay)
         self.spin_auto_delay = QDoubleSpinBox()
         self.spin_auto_delay.setRange(0.5, 30.0)
@@ -2938,7 +2944,7 @@ class MainWindow(QMainWindow):
         h_auto.addWidget(self.btn_auto_start)
 
         self.btn_auto_stop = QPushButton("Stop")
-        self.btn_auto_stop.setStyleSheet("padding: 5px 10px; font-size: 11px;")
+        self.btn_auto_stop.setStyleSheet(theme.BTN)
         self.btn_auto_stop.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_auto_stop.setEnabled(False)
         self.btn_auto_stop.clicked.connect(self.stop_auto_review)
@@ -2975,14 +2981,14 @@ class MainWindow(QMainWindow):
         v_data.addWidget(self.lbl_cloud_info)
 
         btn_open_potree = QPushButton("Open Potree Converted...")
-        btn_open_potree.setStyleSheet("padding: 5px 10px; font-size: 11px;")
+        btn_open_potree.setStyleSheet(theme.BTN)
         btn_open_potree.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_open_potree.clicked.connect(self.open_potree_file)
         v_data.addWidget(btn_open_potree)
 
         btn_open_las = QPushButton("Open LAS / LAZ (Header Only)...")
         btn_open_las.setObjectName("btnSecondary")
-        btn_open_las.setStyleSheet("padding: 5px 10px; font-size: 11px;")
+        btn_open_las.setStyleSheet(theme.BTN)
         btn_open_las.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_open_las.clicked.connect(self.open_las_file)
         v_data.addWidget(btn_open_las)
@@ -3068,22 +3074,6 @@ class MainWindow(QMainWindow):
         self.toggle_pick_layer(False)
         self.toggle_sel_layer(False)
         self._run_js("window.setAllLayersVisibility(false);")
-
-    def clear_picked_highlight(self):
-        self._run_js("window.clearPickedPointHighlight();")
-        if hasattr(self, "lbl_layer_pick_coords"):
-            self.lbl_layer_pick_coords.setText("Position: Click a point to inspect")
-        if hasattr(self, "lbl_layer_pick_attr"):
-            self.lbl_layer_pick_attr.setText("Class: - | Tree ID: - | Intensity: -")
-        if hasattr(self, "btn_layer_view_tree"):
-            self.btn_layer_view_tree.setVisible(False)
-
-    def _on_layer_staged_double_clicked(self, row: int, col: int):
-        staged = self.manager.get_staged_edits()
-        if 0 <= row < len(staged):
-            edit_id = staged[row].get("id")
-            if edit_id:
-                self._run_js(f"window.zoomToStagedEdit({json.dumps(str(edit_id))});")
 
     def _on_layer_color_changed(self):
         mode = self.combo_layer_color.currentData()
@@ -3355,7 +3345,7 @@ class MainWindow(QMainWindow):
                 self._sync_color_combos(None, available_attrs=dims)
             self.status_bar.showMessage(f"Dataset '{info['filename']}' ({info['total_points']:,} points) ready for visual staging.")
         except Exception as e:
-            print(f"[MainWindow] Error loading LAS header: {e}")
+            _log.error(f"Error loading LAS header: {e}")
 
     def load_las_for_editing(self, las_path: str):
         """Full in-memory load for smaller clouds."""
@@ -3466,7 +3456,7 @@ class MainWindow(QMainWindow):
         try:
             self.load_las_header_only(input_las)
         except Exception as e:
-            print(f"[MainWindow] Pre-conversion header read note: {e}")
+            _log.info(f"Pre-conversion header read note: {e}")
 
         self.status_bar.showMessage(f"Converting '{os.path.basename(input_las)}' with PotreeConverter...")
 
@@ -3501,7 +3491,7 @@ class MainWindow(QMainWindow):
             else:
                 self.status_bar.showMessage(f"Successfully converted and loaded '{os.path.basename(out_dir)}'.", 8000)
         except Exception as e:
-            print(f"[MainWindow] Error loading converted cloud: {e}")
+            _log.error(f"Error loading converted cloud: {e}")
 
     def _sync_style_widgets(self, info):
         """Point the shape, sizing-mode and size controls at the active layer's style.
@@ -4014,12 +4004,6 @@ class MainWindow(QMainWindow):
             self.chk_full_neighbors.blockSignals(False)
         self._on_full_neighbors_toggled(checked)
 
-    def _toggle_tree_measure(self, on: bool = True):
-        """Measure tool toggle: click-to-click distances in 3D."""
-        self.activate_web_tool("measure" if on else "nav")
-        self.status_bar.showMessage(
-            "Measure: Ctrl+Click 2 points to measure 3D distance (double-click to clear)" if on else "Measure: off")
-
     def _has_itc_segmentation(self) -> bool:
         """Return True if the active cloud has an ITC/tree ID attribute or discovered tree IDs."""
         if not self.manager:
@@ -4308,7 +4292,7 @@ class MainWindow(QMainWindow):
                 shutil.copy2(seg_las, canonical_las)
                 seg_las = canonical_las
             except Exception as ce:
-                print(f"[MainWindow] Error copying split LAS to edits dir: {ce}")
+                _log.error(f"Error copying split LAS to edits dir: {ce}")
 
         # Stage the edit in PointCloudManager
         edit_label = f"FF3D Split Tree #{itc} -> {list(id_map.values())}" if is_target_included else f"FF3D New Trees -> {list(id_map.values())}"
@@ -4382,7 +4366,7 @@ class MainWindow(QMainWindow):
                         self.settings_store.register_tree_edit(a_int, parent_val, c_int, db_id, seg_las, pt_cnt)
                         self.manager.register_tree_edit(a_int, parent_val, c_int, db_id, seg_las, pt_cnt, id_map)
                 except Exception as reg_err:
-                    print(f"[MainWindow] Error registering tree edits: {reg_err}")
+                    _log.error(f"Error registering tree edits: {reg_err}")
 
                 # 4. Invalidate caches so next query fetches the new single tree
                 if is_target_included:
@@ -4907,23 +4891,6 @@ class MainWindow(QMainWindow):
             "Please use the Polygon Select tool in the top bar to trace a region first."
         )
 
-    def apply_delete_selection(self):
-        if len(self.manager.selected_indices) == 0:
-            QMessageBox.information(self, "No Selection", "No points are currently selected in memory.")
-            return
-
-        reply = QMessageBox.question(
-            self,
-            "Delete Points",
-            f"Are you sure you want to delete {len(self.manager.selected_indices):,} points from this cloud?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        )
-        if reply == QMessageBox.StandardButton.Yes:
-            count = self.manager.delete_selected_points()
-            self.on_edit_applied({"action": "delete_points", "modified_count": count})
-            self.lbl_sel_count.setText("Selection: None")
-            self._run_js("window.clearSelection(false);")
-
     def clear_selection(self):
         self.manager.current_selection = None
         self._run_js("window.clearSelection(true);")
@@ -4945,7 +4912,7 @@ class MainWindow(QMainWindow):
         try:
             ws.save_staged(staged)
         except Exception as e:
-            print(f"[MainWindow] Could not snapshot staged edits: {e}")
+            _log.error(f"Could not snapshot staged edits: {e}")
 
     def refresh_staged_edits_table(self):
         staged = self.manager.get_staged_edits()
@@ -5210,7 +5177,7 @@ class MainWindow(QMainWindow):
             try:
                 self.status_bar.showMessage("Syncing committed edits to active Potree 2.0 octree in place...", 6000)
                 oct_res = self.manager.patch_potree_octree(potree_dir, committed_edits)
-                print(f"[MainWindow] Auto-patched Potree octree {potree_dir}: {oct_res}")
+                _log.info(f"Auto-patched Potree octree {potree_dir}: {oct_res}")
                 # Ensure committed edits are logged to database
                 for e in committed_edits:
                     if not e.get("db_edit_id"):
@@ -5228,7 +5195,7 @@ class MainWindow(QMainWindow):
                             )
                             e["db_edit_id"] = db_id
                         except Exception as log_err:
-                            print(f"[MainWindow] Error logging edit: {log_err}")
+                            _log.error(f"Error logging edit: {log_err}")
 
                     if e.get("type") == "ff3d_split" and e.get("segmented_las"):
                         try:
@@ -5249,17 +5216,17 @@ class MainWindow(QMainWindow):
                                 self.settings_store.register_tree_edit(a_int, parent_val, c_int, e.get("db_edit_id", 0), e["segmented_las"], pt_cnt)
                                 self.manager.register_tree_edit(a_int, parent_val, c_int, e.get("db_edit_id", 0), e["segmented_las"], pt_cnt, id_map)
                         except Exception as tree_err:
-                            print(f"[MainWindow] Error registering tree edit on commit: {tree_err}")
+                            _log.error(f"Error registering tree edit on commit: {tree_err}")
                 self._run_js("window.reloadCurrentPointCloud();")
             except Exception as pe:
-                print(f"[MainWindow] Warning: Failed to patch Potree octree after LAS commit: {pe}")
+                _log.error(f"Warning: Failed to patch Potree octree after LAS commit: {pe}")
 
         ws = getattr(self, "workspace", None)
         if ws is not None and os.path.abspath(out) == os.path.abspath(ws.committed_laz):
             try:
                 ws.record_commit(out, count, mod_pts, sec, getattr(self, "current_potree_dir", None))
             except OSError as me:
-                print(f"[MainWindow] Could not update workspace manifest: {me}")
+                _log.error(f"Could not update workspace manifest: {me}")
             self.lbl_save_status.setText(
                 f"Status: <span style='color:#10b981;'>Committed · workspace up to date</span>")
             self.status_bar.showMessage(
@@ -5364,7 +5331,7 @@ class MainWindow(QMainWindow):
             # Horizontal splitter sizes are intentionally NOT persisted: the
             # sidebar always opens fully expanded (see _apply_loaded_settings).
         except Exception as e:  # persistence must never break editing
-            print(f"[Settings] save failed: {e}")
+            _log.error(f"save failed: {e}")
 
     def _apply_loaded_settings(self):
         """Restore the persisted settings after the page is live.
@@ -5582,9 +5549,6 @@ class MainWindow(QMainWindow):
 
     def set_color_mode(self, mode: str):
         self._run_js(f"window.setColorAttribute('{mode}');")
-
-    def toggle_in_viewport_settings(self):
-        self._run_js("window.toggleSettingsMenu();")
 
     def set_edl_opacity(self, opacity: float):
         self._run_js(f"window.setEDLOpacity({opacity:.2f});")
@@ -6326,7 +6290,7 @@ class MainWindow(QMainWindow):
         h_tid = QHBoxLayout()
         h_tid.setSpacing(4)
         lbl_tid = QLabel("Tree ID:")
-        lbl_tid.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        lbl_tid.setStyleSheet(theme.HINT)
         self.spin_ai_tree = QSpinBox()
         self.spin_ai_tree.setRange(1, 999999)
         self.spin_ai_tree.setValue(1)
@@ -7600,17 +7564,17 @@ class MainWindow(QMainWindow):
 
         self.chk_crown_visible = QCheckBox("Show")
         self.chk_crown_visible.setChecked(True)
-        self.chk_crown_visible.setStyleSheet("font-size: 11px; color: #e2e8f0;")
+        self.chk_crown_visible.setStyleSheet(theme.TEXT)
         self.chk_crown_visible.toggled.connect(self._on_crown_display_changed)
 
         self.chk_crown_fill = QCheckBox("Fill")
         self.chk_crown_fill.setChecked(True)
-        self.chk_crown_fill.setStyleSheet("font-size: 11px; color: #e2e8f0;")
+        self.chk_crown_fill.setStyleSheet(theme.TEXT)
         self.chk_crown_fill.toggled.connect(self._on_crown_display_changed)
 
         self.chk_crown_labels = QCheckBox("Labels")
         self.chk_crown_labels.setChecked(False)
-        self.chk_crown_labels.setStyleSheet("font-size: 11px; color: #e2e8f0;")
+        self.chk_crown_labels.setStyleSheet(theme.TEXT)
         self.chk_crown_labels.toggled.connect(self._on_crown_display_changed)
 
         self.combo_crown_height = QComboBox()

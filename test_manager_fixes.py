@@ -72,9 +72,25 @@ def test_b1_skipped_edits_reported_and_kept_staged():
     m.add_staged_edit({"id": "bad_type", "type": "sphere",
                        "action": "assign_itc", "value": 9})                 # unknown
 
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
+    # The manager logs via `logging` now (applog); capture log records
+    # instead of stdout so the assertion is runner-independent.
+    import logging as _logging
+
+    class _Collect(_logging.Handler):
+        def __init__(self):
+            super().__init__()
+            self.messages = []
+
+        def emit(self, record):
+            self.messages.append(record.getMessage())
+
+    _collector = _Collect()
+    _mgr_logger = _logging.getLogger("potreeeditor.pointcloud_manager")
+    _mgr_logger.addHandler(_collector)
+    try:
         res = m.commit_staged_edits(src, out, chunk_size=500)
+    finally:
+        _mgr_logger.removeHandler(_collector)
 
     assert res["success"] is True
     assert res["edits_count"] == 5, res["edits_count"]
@@ -88,7 +104,7 @@ def test_b1_skipped_edits_reported_and_kept_staged():
     assert remaining == {"bad_poly2", "bad_box", "bad_ff3d", "bad_type"}, remaining
 
     # log message mentions the skipped count
-    log = buf.getvalue().lower()
+    log = "\n".join(_collector.messages).lower()
     assert "skipped" in log and "4" in log, log[-400:]
 
     # the compilable edit really landed in the output

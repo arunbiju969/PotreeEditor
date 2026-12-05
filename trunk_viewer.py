@@ -20,6 +20,9 @@ import numpy as np
 import laspy
 
 from trunk_flatten import build_circle_stack
+from applog import get_logger
+
+_log = get_logger(__name__)
 
 PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><title>Trunk 2D points + circle</title>
 <style>
@@ -349,7 +352,7 @@ class TrunkViewerServer:
                 f"TrunkViewer: could not bind ports {self.port}-{self.port + 19}: {last_err}")
         self.httpd.daemon_threads = True
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
-        print(f"[TrunkViewer] 2D points+circle viewer at http://127.0.0.1:{self.port}/")
+        _log.info(f"2D points+circle viewer at http://127.0.0.1:{self.port}/")
 
     def stop(self):
         if self.httpd:
