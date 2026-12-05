@@ -164,7 +164,13 @@ function layerInfo(pc) {
         pointSize: layerStyle(pc).pointSize,
         pointType: layerStyle(pc).pointType,
         pointSizeType: layerStyle(pc).pointSizeType,
-        points: (pc.potree && pc.potree.numPoints) || pc.numPoints || 0,
+        // PointCloudOctree exposes neither `potree.numPoints` nor `numPoints`
+        // (the old read always yielded 0); the root geometry node carries the
+        // hierarchy's total point count.
+        points: (pc.potree && pc.potree.numPoints) || pc.numPoints
+            || (pc.root && typeof pc.root.getNumPoints === 'function' ? pc.root.getNumPoints() : 0)
+            || (pc.pcoGeometry && pc.pcoGeometry.metadata && pc.pcoGeometry.metadata.points)
+            || 0,
         attributes: getAvailableAttributes(pc)
     };
 }
@@ -173,14 +179,34 @@ function listLayers() {
     return viewer.scene.pointclouds.map(layerInfo);
 }
 
+// A PointCloudOctree is an Object3D whose GPU buffers live in the geometry
+// nodes under pcoGeometry.root — it has no `pc.geometry`, so the old dispose
+// guard in removeLayer could never fire and every remove/reload leaked the
+// octree's vertex buffers. Walk the geometry-node tree and release them.
+function disposeGeometryNodes(node) {
+    if (!node) return;
+    if (node.geometry && typeof node.geometry.dispose === 'function') {
+        try { node.geometry.dispose(); } catch (e) {}
+        node.geometry = null;
+        node.loaded = false;
+    }
+    const kids = node.children
+        ? (Array.isArray(node.children) ? node.children : Object.values(node.children))
+        : [];
+    for (const k of kids) {
+        if (k) disposeGeometryNodes(k);
+    }
+}
+
 function removeLayer(name) {
     const pc = layerByName(name);
     if (!pc) return listLayers();
     viewer.scene.scenePointCloud.remove(pc);
     const idx = viewer.scene.pointclouds.indexOf(pc);
     if (idx >= 0) viewer.scene.pointclouds.splice(idx, 1);
-    if (pc.geometry && typeof pc.geometry.dispose === 'function') {
-        try { pc.geometry.dispose(); } catch (e) {}
+    disposeGeometryNodes(pc.pcoGeometry && pc.pcoGeometry.root);
+    if (pc.material && typeof pc.material.dispose === 'function') {
+        try { pc.material.dispose(); } catch (e) {}
     }
     if (currentPointCloud === pc) currentPointCloud = null;
     if (activeLayerName === name) {
@@ -266,10 +292,16 @@ overlayScene.name = 'potree_editor_overlay_scene';
 const overlayCamP = new THREE.PerspectiveCamera(60, 1, 0.05, 2e6);
 const overlayCamO = new THREE.OrthographicCamera(-1, 1, 1, -1, 0.05, 2e6);
 
-// Enforce close near clipping plane (5cm) on main camera so points never clip when close up or at steep angles
+// Near-plane floor (5cm) so points never clip when close up — but do NOT
+// clamp an adaptive near plane back down to 0.05: the fork's viewer fix
+// raises near with the octree scale, and overriding it every frame gives a
+// 0.05:2e6 depth range that z-fights at distance.
+const _scratchUp = new THREE.Vector3();
+const _scratchBadge = new THREE.Vector3();
+const _scratchPole = new THREE.Vector3();
 viewer.addEventListener('update', () => {
     const cam = viewer.scene.getActiveCamera();
-    if (cam && (cam.near > 0.05 || cam.near <= 0 || isNaN(cam.near))) {
+    if (cam && (cam.near <= 0 || isNaN(cam.near))) {
         cam.near = 0.05;
         cam.updateProjectionMatrix();
     }
@@ -545,8 +577,12 @@ window.reloadCurrentPointCloud = async function() {
     if (!url) return;
     console.log('[PotreeHybrid] Reloading active point cloud layer:', name);
     removeLayer(name);
-    const cleanUrl = url.split('?')[0];
-    await window.loadPointCloudUrl(cleanUrl, name);
+    // The old code stripped the query ("byte-identical refetch") which made
+    // cache-busting impossible; the server also sends no-store for /clouds/,
+    // but a fresh token is defense-in-depth against any intermediary cache.
+    const sep = url.includes('?') ? '&' : '?';
+    const bustedUrl = `${url}${sep}_r=${Date.now()}`;
+    await window.loadPointCloudUrl(bustedUrl, name);
 };
 
 // ---------------------------------------------------------------------------
@@ -1686,8 +1722,9 @@ viewer.addEventListener('update', () => {
             }
 
             // Calculate the camera's visual "up" vector in local marker space
-            const camUp = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
-            const badgeOffset = camUp.clone().multiplyScalar(3.8);
+            // (scratch vectors: the update loop runs every frame)
+            _scratchUp.set(0, 1, 0).applyQuaternion(camera.quaternion);
+            const badgeOffset = _scratchBadge.copy(_scratchUp).multiplyScalar(3.8);
 
             // Position callout badge visually above the target reticle from any viewing angle
             if (pickedPointLabel) {
@@ -1696,7 +1733,7 @@ viewer.addEventListener('update', () => {
 
             // Update leader line to connect reticle to callout badge
             if (pickedPointPole) {
-                const poleTarget = badgeOffset.clone().multiplyScalar(0.85);
+                const poleTarget = _scratchPole.copy(badgeOffset).multiplyScalar(0.85);
                 const posAttr = pickedPointPole.geometry.attributes.position;
                 posAttr.setXYZ(1, poleTarget.x, poleTarget.y, poleTarget.z);
                 posAttr.needsUpdate = true;
@@ -1734,15 +1771,15 @@ viewer.addEventListener('update', () => {
                     m.reticleGroup.quaternion.copy(camera.quaternion);
                 }
 
-                const camUp = new THREE.Vector3(0, 1, 0).applyQuaternion(camera.quaternion);
-                const badgeOffset = camUp.clone().multiplyScalar(3.2);
+                _scratchUp.set(0, 1, 0).applyQuaternion(camera.quaternion);
+                const badgeOffset = _scratchBadge.copy(_scratchUp).multiplyScalar(3.2);
 
                 if (m.badge) {
                     m.badge.position.copy(badgeOffset);
                 }
 
                 if (m.pole) {
-                    const poleTarget = badgeOffset.clone().multiplyScalar(0.85);
+                    const poleTarget = _scratchPole.copy(badgeOffset).multiplyScalar(0.85);
                     const posAttr = m.pole.geometry.attributes.position;
                     posAttr.setXYZ(1, poleTarget.x, poleTarget.y, poleTarget.z);
                     posAttr.needsUpdate = true;
@@ -2026,12 +2063,30 @@ function handleSelectionResult(data) {
     showToast(`Found ${count.toLocaleString()} points inside selection.`);
 }
 
+function disposeObject3D(obj) {
+    if (!obj) return;
+    obj.traverse(o => {
+        if (o.geometry && typeof o.geometry.dispose === 'function') {
+            try { o.geometry.dispose(); } catch (e) {}
+        }
+        if (o.material) {
+            const mats = Array.isArray(o.material) ? o.material : [o.material];
+            for (const m of mats) {
+                if (m && typeof m.dispose === 'function') {
+                    try { m.dispose(); } catch (e) {}
+                }
+            }
+        }
+    });
+}
+
 function clearSelection(notifyServer = true) {
     clearPickedPointHighlight();
     if (inspectCard) inspectCard.style.display = 'none';
 
     if (polygonLine) {
         overlayScene.remove(polygonLine);
+        disposeObject3D(polygonLine);   // was: removed without disposing GPU buffers
         polygonLine = null;
     }
     if (activeSelectionMesh) {
@@ -2044,7 +2099,17 @@ function clearSelection(notifyServer = true) {
         if (viewer.scene.volumes && viewer.scene.volumes.includes(activeSelectionMesh)) {
             viewer.scene.removeVolume(activeSelectionMesh);
         }
+        disposeObject3D(activeSelectionMesh);
         activeSelectionMesh = null;
+    }
+    // Any box volumes left over from previous selections (the old code only
+    // removed the *last* one) accumulate in viewer.scene.volumes with live
+    // drop listeners; clear them all.
+    if (viewer.scene && Array.isArray(viewer.scene.volumes)) {
+        for (const v of viewer.scene.volumes.slice()) {
+            try { viewer.scene.removeVolume(v); } catch (e) {}
+            disposeObject3D(v);
+        }
     }
     polygonPoints = [];
     currentSelectionStats = null;
@@ -2535,6 +2600,9 @@ window.showTrunkCylinder = function (p) {
     if (!p || !viewer.scene || !viewer.scene.scene) return;
     const radius = Number(p.radius), height = Number(p.height);
     if (!(radius > 0) || !(height > 0)) return;
+    // Malformed payloads (short/missing center or axis) must not throw.
+    if (!Array.isArray(p.center) || p.center.length < 3
+        || !Array.isArray(p.axis) || p.axis.length < 3) return;
     const center = new THREE.Vector3(Number(p.center[0]), Number(p.center[1]), Number(p.center[2]));
     const axis = new THREE.Vector3(Number(p.axis[0]), Number(p.axis[1]), Number(p.axis[2]));
     if (axis.lengthSq() < 1e-12) return;
@@ -2584,8 +2652,12 @@ window.showTrunkCircles = function (bands, axisArr) {
     window.clearTrunkCircles();
     if (!bands || !bands.length || !viewer.scene || !viewer.scene.scene) return;
     const axis = axisArr && axisArr.length === 3
-        ? new THREE.Vector3(axisArr[0], axisArr[1], axisArr[2]).normalize()
+        ? new THREE.Vector3(Number(axisArr[0]), Number(axisArr[1]), Number(axisArr[2]))
         : new THREE.Vector3(0, 0, 1);
+    if (!isFinite(axis.x) || !isFinite(axis.y) || !isFinite(axis.z) || axis.lengthSq() < 1e-12) {
+        axis.set(0, 0, 1);   // degenerate fit: fall back to vertical instead of NaN quaternions
+    }
+    axis.normalize();
     const group = new THREE.Group();
     const radii = bands.filter(b => b.circle_world && b.circle_world.radius > 0)
                        .map(b => b.circle_world.radius);
@@ -3742,6 +3814,10 @@ window.closeTreeOverlay = function () {
         treeOverlayTargetBBox = null;
         showTreeBBox();
         clearMeasure();
+        // Trunk cylinder/rings were fitted for this tree; leaving them
+        // floating over the restored main cloud is misleading.
+        if (typeof window.clearTrunkCylinder === 'function') window.clearTrunkCylinder();
+        if (typeof window.clearTrunkCircles === 'function') window.clearTrunkCircles();
     }
     updateStandFilterHud();
     if (inspectCard) inspectCard.style.display = 'none';
@@ -3754,10 +3830,32 @@ window.closeTreeOverlay = function () {
 window.hideTreeOverlay = window.showMainCloudContext;
 
 const treeBufferCache = new Map();
+// Monotonic guard: overlapping viewTreeById calls (e.g. reload -> viewTree)
+// must not let the slower response overwrite the newer tree.
+let treeViewSeq = 0;
+// Byte-capped LRU: entries are whole ArrayBuffers (an all_points entry can be
+// gigabytes), so the cache must evict on total size, not entry count. Map
+// preserves insertion order; re-setting a key moves it to the end.
+const TREE_CACHE_MAX_BYTES = 2 * 1024 * 1024 * 1024;
+let treeCacheBytes = 0;
+
+function treeCacheSet(key, buf) {
+    const old = treeBufferCache.get(key);
+    if (old) treeCacheBytes -= old.byteLength;
+    treeBufferCache.set(key, buf);
+    treeCacheBytes += buf.byteLength;
+    while (treeCacheBytes > TREE_CACHE_MAX_BYTES && treeBufferCache.size > 1) {
+        const oldestKey = treeBufferCache.keys().next().value;
+        if (oldestKey === key) break;          // never evict the entry just stored
+        const ob = treeBufferCache.get(oldestKey);
+        treeCacheBytes -= ob ? ob.byteLength : 0;
+        treeBufferCache.delete(oldestKey);
+    }
+}
 
 async function prefetchTree(itcValue, hintX, hintY) {
     const num = Number(itcValue);
-    if (!num || num <= 0 || treeBufferCache.has(num)) return;
+    if (!num || num <= 0) return;
     try {
         const payload = { itc: num };
         if (hintX !== undefined && hintX !== null) payload.x = Number(hintX);
@@ -3768,12 +3866,11 @@ async function prefetchTree(itcValue, hintX, hintY) {
             body: JSON.stringify(payload)
         });
         if (res.ok) {
-            const buf = await res.arrayBuffer();
-            treeBufferCache.set(num, buf);
-            if (treeBufferCache.size > 80) {
-                const firstKey = treeBufferCache.keys().next().value;
-                treeBufferCache.delete(firstKey);
-            }
+            // Server-side warm only. The old code stored the buffer under a
+            // numeric key that viewTreeById's composite string keys never
+            // read - write-only dead weight. Drain the body so the server's
+            // cache is populated and the connection can be reused.
+            await res.arrayBuffer().catch(() => {});
         }
     } catch (_) {}
 }
@@ -3782,17 +3879,20 @@ window.prefetchTree = prefetchTree;
 window.invalidateTreeCache = function (itcValue) {
     if (itcValue === undefined || itcValue === null) {
         treeBufferCache.clear();
+        treeCacheBytes = 0;
         console.log('[PotreeHybrid] Cleared all treeBufferCache entries');
         return;
     }
     const num = Number(itcValue);
     const prefix = `${num}_`;
     for (const key of Array.from(treeBufferCache.keys())) {
-        if (key === num || (typeof key === 'string' && key.startsWith(prefix))) {
+        if (key === num || key.startsWith(prefix)) {
+            const ob = treeBufferCache.get(key);
+            treeCacheBytes -= ob ? ob.byteLength : 0;
             treeBufferCache.delete(key);
         }
     }
-    console.log(`[PotreeHybrid] Invalidated treeBufferCache for Tree #${num}`);
+    console.log(`[PotreeHybrid] Invalidated treeBufferCache for Tree #${itcValue}`);
 };
 
 // Neighbour trees are opt-in, matching the Forestry tab's "Include Neighbors"
@@ -3807,6 +3907,7 @@ window.isFullNeighbors = function () {
 
 window.viewTreeById = async function (itcValue, hintX, hintY, radius, neighborMode, groundRadius, endpoint, keepTreeIds, fullNeighbors) {
     if (itcValue === null || itcValue === undefined) return;
+    const mySeq = ++treeViewSeq;
     const num = Number(itcValue);
     const ep = endpoint || '/api/get_tree';
     const isAll = (ep === '/api/get_all_points') || (itcValue === 0) || (itcValue === 'all');
@@ -3864,7 +3965,10 @@ window.viewTreeById = async function (itcValue, hintX, hintY, radius, neighborMo
             });
             if (!res.ok) throw new Error(`${ep} -> HTTP ${res.status}`);
             buf = await res.arrayBuffer();
-            treeBufferCache.set(cacheKey, buf);
+            if (mySeq !== treeViewSeq) return;   // a newer view request superseded this one
+            treeCacheSet(cacheKey, buf);
+        } else if (mySeq !== treeViewSeq) {
+            return;                               // cached path: same staleness check
         }
 
         const dv = new DataView(buf);

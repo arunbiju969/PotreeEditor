@@ -2676,8 +2676,13 @@ class MainWindow(QMainWindow):
         self.lbl_recon_status.setText(
             f"Tree #{itc}: {n_circles}/{len(bands)} slab circles fitted.")
         self.log_console("RECON", f"Tree #{itc}: {n_circles}/{len(bands)} slab circles fitted.", level="success")
-        params = dict(bands=bands, axis=axis if axis else [0, 0, 1])
-        self._run_js(f"if (window.showTrunkCircles) window.showTrunkCircles({json.dumps(bands)}, {json.dumps(axis if axis else [0,0,1])});")
+        # The viewport draws rings from circle_world/branch flags only; the
+        # per-slab point clouds, UV pairs, intensity traces and density grids
+        # (pts/uv/int/grid/mask) are viewer-only payloads — serializing them
+        # into runJavaScript costs megabytes per tree for nothing.
+        HEAVY = ("pts", "uv", "int", "grid", "mask")
+        light_bands = [{k: v for k, v in b.items() if k not in HEAVY} for b in bands]
+        self._run_js(f"if (window.showTrunkCircles) window.showTrunkCircles({json.dumps(light_bands)}, {json.dumps(axis if axis else [0, 0, 1])});")
 
     def _fit_trunk_cylinder_action(self):
         """Kick off a trunk cylinder fit for the tree currently in the Forestry view."""
