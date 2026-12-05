@@ -25,12 +25,23 @@ Two measured quirks drive the design:
 * ``metadata.json`` caches per-attribute statistics, including a classification
   histogram that drives potree's colour-by-classification UI, so they are recomputed
   after a patch instead of left lying.
+
+In-place write safety (B7b): ``octree.bin`` may be streamed by the browser while a
+patch runs, so every in-place writer (``patch``, ``patch_edits``, ``revert_edit``)
+first snapshots the file to ``octree.bin.bak`` (only if no backup exists yet -- the
+first snapshot of a session is the true original, later patches must not clobber
+it; delete the ``.bak`` deliberately to start a new snapshot), and flushes +
+``os.fsync`` after writing.  ``revert_edit`` restores the exact pre-edit attribute
+values when ``patch_edits`` stored them on the edit record (``prev_itc``,
+``prev_classification``, ``prev_tree_id``, ``prev_semantic_pred``); the old
+segmented-LAS heuristic remains only as a fallback for edits recorded before this.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import shutil
 import struct
 import sys
 import tempfile
@@ -176,6 +187,113 @@ class Potree2Cloud:
                                mm["z"][records]]).astype(np.float64) * sc + of
 
     # ---- editing -------------------------------------------------------------
+    def _ensure_backup(self) -> Path | None:
+        """Snapshot octree.bin to octree.bin.bak before the first in-place write.
+
+        The backup is created only when none exists yet: within one session the
+        true original must survive every later patch, so a second patch must not
+        clobber the backup with already-patched bytes.  Delete ``octree.bin.bak``
+        explicitly to start a fresh snapshot (documented choice, B7b).  The copy
+        is staged next to the target and moved into place with ``os.replace``, so
+        an interrupted backup cannot leave a half-written ``.bak``.
+        """
+        bak = self.octree_path.with_name(self.octree_path.name + ".bak")
+        if bak.exists():
+            return None
+        staged = bak.with_name(bak.name + f".staging{os.getpid()}")
+        try:
+            shutil.copyfile(self.octree_path, staged)
+            os.replace(staged, bak)
+        except BaseException:
+            staged.unlink(missing_ok=True)
+            raise
+        return bak
+
+    def _fsync_memmap(self, mm: np.ndarray) -> None:
+        """flush + fsync so patched bytes reach disk before the browser streams them.
+
+        numpy 2.x memmaps no longer expose ``fileno()``, and Python's
+        ``mmap.mmap`` has none either, so the sync goes through a freshly
+        opened descriptor of the same file (O_RDWR where possible; Linux
+        fsyncs a read-only descriptor just as well).
+        """
+        mm.flush()
+        name = str(getattr(mm, "filename", None) or self.octree_path)
+        try:
+            fd = os.open(name, os.O_RDWR)
+        except OSError:
+            fd = os.open(name, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def _snapshot_prev(self, mm: np.ndarray, edit: dict, records: np.ndarray) -> None:
+        """Store the pre-edit attribute values of ``records`` on the edit dict.
+
+        Stored as JSON-serialisable ``{"records": [...], "values": [...]}`` dicts
+        under ``prev_itc`` / ``prev_classification`` / ``prev_tree_id`` /
+        ``prev_semantic_pred`` so :meth:`revert_edit` can restore the true prior
+        state instead of guessing (B7b).  The first snapshot wins: re-patching an
+        edit must not overwrite the values a later revert needs.
+        """
+        if any(k in edit for k in ("prev_itc", "prev_classification",
+                                   "prev_tree_id", "prev_semantic_pred")):
+            return
+        tree_field = ("tree_id" if "tree_id" in self.dtype.names
+                      else "treeID" if "treeID" in self.dtype.names else None)
+        wanted = [a for a in ("itc", "classification", "semantic_pred")
+                  if a in self.dtype.names]
+        if tree_field:
+            wanted.append(tree_field)
+        if not wanted or len(records) == 0:
+            return
+        recs = np.asarray(records, dtype=np.int64)
+        for attr in wanted:
+            key = "prev_tree_id" if attr == tree_field else f"prev_{attr}"
+            edit[key] = {"records": recs.tolist(),
+                         "values": np.asarray(mm[attr][recs]).tolist()}
+
+    def _revert_from_prev(self, edit: dict, prev_keys: list) -> dict:
+        """True inverse: restore the exact pre-edit values snapshotted at patch time."""
+        records = None
+        for k in prev_keys:
+            recs = np.asarray(edit[k]["records"], dtype=np.int64)
+            if records is None:
+                records = recs
+            elif len(recs) != len(records) or not np.array_equal(recs, records):
+                raise ValueError(f"revert: stored {k} covers different records than the "
+                                 f"other previous-value entries; cannot build an inverse")
+        if records is None or records.size == 0:
+            return {"success": True, "reverted_points": 0,
+                    "touched_attributes": [], "inverse": "stored-pre-edit-values"}
+        if records.min() < 0 or records.max() >= self.record_count:
+            raise ValueError("revert: stored record indices fall outside octree.bin — "
+                             "the cloud was likely reconverted since the edit")
+        self._ensure_backup()
+        mm = self.records("r+")
+        touched = []
+        try:
+            for k in prev_keys:
+                attr = k[len("prev_"):]
+                if attr == "tree_id" and "tree_id" not in self.dtype.names \
+                        and "treeID" in self.dtype.names:
+                    attr = "treeID"
+                if attr not in self.dtype.names:
+                    continue
+                ftype = self.dtype.fields[attr][0]
+                mm[attr][records] = np.asarray(edit[k]["values"], dtype=ftype)
+                touched.append(attr)
+            self._fsync_memmap(mm)
+            for attr in touched:
+                self.refresh_statistics(attr, mm)
+            if touched:
+                self.write_metadata()
+            return {"success": True, "reverted_points": int(records.size),
+                    "touched_attributes": touched, "inverse": "stored-pre-edit-values"}
+        finally:
+            del mm
+
     def patch(self, name: str, value, selection: np.ndarray | None = None,
               mode: str = "r+", dry_run: bool = False) -> dict:
         """Write ``value`` into ``name`` for the selected records.
@@ -185,6 +303,8 @@ class Potree2Cloud:
         array over record indices.  Returns how many points changed, with the before
         and after statistics for the touched records.
         """
+        if not dry_run:
+            self._ensure_backup()               # B7b: snapshot before in-place write
         mm = self.records("r+" if not dry_run else "r")
         try:
             target = np.asarray(mm[name])
@@ -210,7 +330,7 @@ class Potree2Cloud:
                 if not dry_run and changed_total:
                     sel = touched[differs]
                     target[sel] = new[differs]
-                    mm.flush()
+                    self._fsync_memmap(mm)      # flush + fsync (B7b)
             stats = {"attribute": name, "records": int(touched.size),
                      "changed": changed_total, "source_attribute": check_src,
                      "before_unique": before_unique[:16] if before_unique else None}
@@ -265,6 +385,7 @@ class Potree2Cloud:
         if not edits:
             return {"changed_points": 0, "touched_attributes": []}
 
+        self._ensure_backup()                   # B7b: snapshot before in-place write
         mm = self.records("r+")
         touched_attrs = set()
         total_changed = 0
@@ -347,6 +468,7 @@ class Potree2Cloud:
                     if valid.any():
                         cand_matched = cands[valid]
                         matched_seg_idx = indices[valid]
+                        self._snapshot_prev(mm, edit, cand_matched)   # B7b: true-inverse data
                         new_itcs = mapped_itc[matched_seg_idx]
 
                         if has_itc:
@@ -403,6 +525,7 @@ class Potree2Cloud:
                         matched = np.array([], dtype=int)
 
                     if len(matched) > 0:
+                        self._snapshot_prev(mm, edit, matched)        # B7b: true-inverse data
                         total_changed += len(matched)
                         if action == "assign_itc":
                             if has_itc:
@@ -423,7 +546,7 @@ class Potree2Cloud:
                                 mm["classification"][matched] = int(val)
                                 touched_attrs.add("classification")
 
-            mm.flush()
+            self._fsync_memmap(mm)              # flush + fsync (B7b)
             for attr_name in touched_attrs:
                 self.refresh_statistics(attr_name, mm)
             self.write_metadata()
@@ -437,9 +560,21 @@ class Potree2Cloud:
             del mm
 
     def revert_edit(self, edit: dict) -> dict:
-        """Revert a previously committed edit in place in octree.bin and metadata.json."""
+        """Revert a previously committed edit in place in octree.bin and metadata.json.
+
+        If the edit record carries the pre-edit attribute values snapshotted by
+        :meth:`patch_edits` (``prev_itc`` / ``prev_classification`` /
+        ``prev_tree_id`` / ``prev_semantic_pred``, each ``{"records": [...],
+        "values": [...]}``), those are restored verbatim -- a true inverse (B7b).
+        Only edits recorded before that mechanism existed fall back to the
+        segmented-LAS heuristic below, which is lossy by construction.
+        """
         etype = edit.get("type", edit.get("edit_type", "ff3d_split"))
         if etype == "ff3d_split":
+            prev_keys = [k for k in ("prev_itc", "prev_classification",
+                                     "prev_tree_id", "prev_semantic_pred") if edit.get(k)]
+            if prev_keys:
+                return self._revert_from_prev(edit, prev_keys)
             target_itc = edit.get("target_itc")
             is_target_included = edit.get("is_target_included", target_itc is not None)
             seg_las = edit.get("segmented_las") or edit.get("segmented_las_path")
@@ -467,6 +602,7 @@ class Potree2Cloud:
             # In the split, points with seg_tree_ids >= 0 were the individual trees
             tree_points = seg_tree_ids >= 0
 
+            self._ensure_backup()               # B7b: snapshot before in-place write
             mm = self.records("r+")
             touched_attrs = set()
             total_reverted = 0
@@ -540,7 +676,7 @@ class Potree2Cloud:
                                 touched_attrs.add("semantic_pred")
                             total_reverted += int(is_tree_pt.sum())
 
-                mm.flush()
+                self._fsync_memmap(mm)          # flush + fsync (B7b)
                 for attr_name in touched_attrs:
                     self.refresh_statistics(attr_name, mm)
                 if touched_attrs:

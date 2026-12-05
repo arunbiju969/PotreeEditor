@@ -140,6 +140,16 @@ Runs land in the workspace at `<master>.potreeedit/segmented/pipeline/` as `<ste
 
 **The Activity console narrates the run**: the parameters a run started with, every line the engine prints (model build, per-region progress, per-tile inference, merge, seam stitch), the running tile/tree counts, and the final file with elapsed time and tree count — errors land at `error` level with the engine's message. When the engine dies outright, the message carries its exit code and the last line it printed, e.g. `ForestFormer3D engine stopped (exit 9: typically out of memory — try Tiled Tract mode) — last line: [MEM] pruned best_masks 41600 -> 41599`. Progress is a real percentage: the engine sweeps the cloud in cylindrical *regions* and reports `k/n`, which drives the bar, an ETA, and one milestone line per 10 % — `44% · tile 2/4 · region 4/9 · 2 m 10 s elapsed · ~2 m 45 s left`. Tiled runs count tiles *and* their regions, so the percent spans the whole job. The console drawer under the viewport opens with the app (drag it, or use `⤢`; the height and open/closed state are remembered), and a Segmentation run opens it automatically. Closing the window mid-run cancels the pass: the pass is interrupted and the CUDA child terminated, so the GPU is released instead of chewing on a detached process after the editor is gone.
 
+### PotreeConverter (LAS → Potree 2.0 conversion)
+
+The convert-and-load path needs **PotreeConverter 2.1.2**, and its `tools/` folder (177 MB) is git-ignored, so a fresh clone must provision it once:
+
+```bash
+./setup_potree_converter.sh    # Linux: downloads the official release into tools/
+```
+
+That lands the binary at `tools/PotreeConverter_2.1.2_x64_linux/PotreeConverter` — exactly where `conversion_dialog.find_potree_converter` probes (priority: `$POTREE_CONVERTER` → `PATH` → `tools/` → `potree/libs/PotreeConverter2/PotreeConverter.exe`). On Windows the converter ships with the renderer via `setup_potree_assets.bat` (`potree\libs\PotreeConverter2\PotreeConverter.exe`). 2.1.2 is pinned deliberately: 2.1.5 auto-picks shallower octree depths on large clouds.
+
 ---
 
 ## Experimental: Trunk Reconstruction

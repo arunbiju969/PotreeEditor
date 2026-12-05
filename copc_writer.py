@@ -47,6 +47,7 @@ Known limits of this first version (all raise, never silently corrupt):
 from __future__ import annotations
 
 import math
+import os
 import struct
 from pathlib import Path
 from typing import Iterable, Optional
@@ -102,22 +103,31 @@ def assign_levels(xyz: np.ndarray, center: np.ndarray, halfsize: float,
 
     Mirrors the shipped sample's shape: the root itself keeps the points of cells
     that were never subdivided, so no entry has a point count of zero for no reason.
+
+    Memory is O(points), never O(index space): only the points still *pending* at
+    each level are counted, and the counting is sort-based (``np.unique``) instead
+    of ``np.bincount``.  The previous version ran ``np.bincount`` over the full
+    ``(2**lvl)**3`` octant index space at every level -- at ``max_level=12`` that
+    is ~6.9e10 int64 counters (~550 GB) and raised ``MemoryError`` even for tiny
+    clouds (ANALYSIS-2026-12-04 B6, reproduced under a 4 GB cap).  It also
+    recounted *all* points at every level instead of just the pending ones.
     """
     n = len(xyz)
     side = 2.0 * halfsize
     levels = np.full(n, max_level, dtype=np.int32)
-    pending = np.ones(n, dtype=bool)
+    pending = np.arange(n, dtype=np.int64)          # indices of still-unassigned points
     for lvl in range(0, max_level + 1):
-        cell = side / (1 << lvl)
-        idx = _cell_indices(xyz, center - halfsize, cell, lvl)
-        flat = (idx[:, 0] * (1 << lvl) + idx[:, 1]) * (1 << lvl) + idx[:, 2]
-        counts = np.bincount(flat)
-        fits = counts[flat] <= chunk_size
-        take = pending & fits
-        levels[take] = lvl
-        pending &= ~fits
-        if not pending.any():
+        if pending.size == 0:
             break
+        cell = side / (1 << lvl)
+        idx = _cell_indices(xyz[pending], center - halfsize, cell, lvl)
+        n_cells = 1 << lvl
+        flat = (idx[:, 0] * n_cells + idx[:, 1]) * n_cells + idx[:, 2]
+        # sort-based counting: peak memory O(pending), independent of 2**(3*lvl)
+        _uniq, inv, counts = np.unique(flat, return_inverse=True, return_counts=True)
+        fits = counts[inv] <= chunk_size
+        levels[pending[fits]] = lvl
+        pending = pending[~fits]
     return levels
 
 
@@ -291,6 +301,12 @@ def write_copc(src: Path, out: Path, chunk_size: int = 40_000, max_level: Option
                max_page_entries: int = MAX_PAGE_ENTRIES) -> dict:
     """Convert ``src`` (LAS/LAZ) into the COPC file ``out``.
 
+    Atomic (B7a): every byte is written to ``out.tmp`` in the same directory and
+    ``os.replace`` publishes it only after all layout asserts have passed.  On
+    any failure the temp file is removed, the destination fd is closed, and
+    ``out`` is left exactly as it was -- never truncated, never half-written.
+    Pre-existing ``out`` is only ever replaced by a complete, verified file.
+
     ``carry_crs`` copies CRS VLRs (WKT records 2111/2112) from the source and keeps
     the global-encoding WKT bit, which is what makes two datasets in the same CRS
     line up with vector overlays and basemaps.  ``wkt`` overrides the CRS text.
@@ -303,6 +319,13 @@ def write_copc(src: Path, out: Path, chunk_size: int = 40_000, max_level: Option
     fmt = header.point_format
     if header.version.major != 1 or header.version.minor != 4:
         header.major_version, header.minor_version = 1, 4
+    # The point data written below is always LAZ (one chunk per node, laszip
+    # VLR), so the header must advertise the LAS 1.4 compressed point-format
+    # bit.  laspy derives ``are_points_compressed`` from bit 7 of the format
+    # byte when reading and picks the LAZ decoder from it; without this, an
+    # uncompressed-LAS source produced a COPC that laspy read back as raw
+    # garbage.  Idempotent for LAZ sources, which already carry the bit.
+    header.are_points_compressed = True
 
     scale = np.asarray(header.scales, dtype=np.float64)
     offset = np.asarray(header.offsets, dtype=np.float64)
@@ -369,115 +392,131 @@ def write_copc(src: Path, out: Path, chunk_size: int = 40_000, max_level: Option
     option_bytes = _extra_bytes_option_bytes(header_blob)
 
     out.parent.mkdir(parents=True, exist_ok=True)
-    dest = open(out, "wb")
-    header.write_to(dest)
-    if dest.tell() != header_bytes:
-        dest.close()
-        raise AssertionError(f"header is {dest.tell()} bytes, expected {header_bytes}")
-    for at in option_bytes:
-        dest.seek(at)
-        dest.write(b"\x00")
-    dest.seek(header_bytes)
+    # ---- atomic write phase -----------------------------------------------------
+    # Everything is written to ``out.tmp`` (same directory) and only moved into
+    # place with os.replace once *every* assert below has passed.  On any failure
+    # the temp file is unlinked and ``out`` is never created, truncated, or left
+    # half-written, and the destination fd is always closed (B7a).
+    tmp = out.with_name(out.name + ".tmp")
+    dest = open(tmp, "wb")
+    try:
+        header.write_to(dest)
+        if dest.tell() != header_bytes:
+            raise AssertionError(f"header is {dest.tell()} bytes, expected {header_bytes}")
+        for at in option_bytes:
+            dest.seek(at)
+            dest.write(b"\x00")
+        dest.seek(header_bytes)
 
-    # ---- point data: one LAZ chunk per node -----------------------------------
-    comp = lazrs.LasZipCompressor(dest, lazrs.LazVlr(laz_bytes))
-    # The compressor reserves the 8 bytes at the head of the point data for the
-    # offset to the LAZ chunk table, so the first chunk starts 8 bytes further on.
-    # (lazrs buffers, so its tell() lags behind that reservation.)
-    data_start = header_bytes + 8
-    offsets: dict[tuple, tuple[int, int]] = {}
-    chunked, written = [], 0
-    for node in postorder:
-        idx = keys[node]
-        if len(idx):
-            batch = np.ascontiguousarray(rec[idx])
-            comp.compress_many(np.frombuffer(batch, np.uint8))
-            comp.finish_current_chunk()                  # one LAZ chunk per node
-            chunked.append(node)
-        else:
-            offsets[node] = (data_start, 0)              # structural node: no chunk
-        written += len(idx)
-    comp.done()
-    dest.close()
-    if written != len(xyz):
-        raise AssertionError(f"compressed {written:,} points, source has {len(xyz):,}")
-
-    # lazrs buffers, so the chunk table it just wrote is the only trustworthy
-    # record of where each chunk landed.  COPC wants one chunk per node, so table
-    # entry i is node i in write order, and the ranges follow by summing sizes.
-    table = _read_chunk_table(out, laz_bytes)
-    while table and table[-1][0] == 0:
-        table.pop()           # done() always closes one empty trailing chunk
-    if len(table) != len(chunked):
-        raise NotImplementedError(
-            f"lazrs closed {len(table)} LAZ chunks for {len(chunked)} nodes, but COPC needs "
-            f"one chunk per node.  chunk_size={chunk_size:,}: keep it at or below the lazrs "
-            f"batch size (50,000) so no node is split across chunks.")
-    at = data_start
-    for node, (_npoints, nbytes) in zip(chunked, table):
-        offsets[node] = (at, nbytes)
-        at += nbytes
-    point_data_end = at
-    # Prove the layout: the chunk table the file advertises must start exactly
-    # where the chunks end. This is how the shipped sample is laid out too.
-    # Newer lazrs builds record the advertised offset after the 4-byte
-    # num_chunks field, i.e. data_end (laz-perf) or data_end + 4 (lazrs).
-    with open(out, "rb") as fh:
-        fh.seek(header_bytes)
-        chunk_table_pos = struct.unpack("<q", fh.read(8))[0]
-    if chunk_table_pos not in (point_data_end, point_data_end + 4):
-        raise AssertionError(
-            f"chunks cover {data_start:,}..{point_data_end:,} but the file says the LAZ "
-            f"chunk table starts at {chunk_table_pos:,}")
-
-    # ---- hierarchy pages, root page in a VLR, then patch the info VLR ---------
-    children: dict[tuple, list] = {}
-    for node in preorder:
-        lvl, x, y, z = node
-        if lvl:
-            children.setdefault((lvl - 1, x >> 1, y >> 1, z >> 1), []).append(node)
-    pages, subpages, links = paginate_tree(preorder, children, max_page_entries)
-
-    # Every position is knowable before writing anything: a page is just entries, the
-    # root page sits in the VLR payload at the current end of file, and child pages
-    # follow it back to back.
-    hier_vlr_start = out.stat().st_size
-    vlr_header = (struct.pack("<2s16sHH", b"\x00\x00", b"copc", 1000,
-                              ENTRY.size * len(pages[0]))
-                  + b"EPT Hierarchy".ljust(32, b"\x00"))
-    page_pos = [hier_vlr_start + len(vlr_header)]
-    for i in range(1, len(pages)):
-        page_pos.append(page_pos[-1] + ENTRY.size * len(pages[i - 1]))
-
-    blobs = []
-    for index, page in enumerate(pages):
-        rows = []
-        for node in page:
-            lvl, x, y, z = node
-            if (index, node) in links:      # children live in another page
-                kid = subpages[node]
-                rows.append((lvl, x, y, z, page_pos[kid], ENTRY.size * len(pages[kid]), -1))
-            elif counts[node] > 0:
-                off, size = offsets[node]
-                rows.append((lvl, x, y, z, off, size, counts[node]))
+        # ---- point data: one LAZ chunk per node --------------------------------
+        comp = lazrs.LasZipCompressor(dest, lazrs.LazVlr(laz_bytes))
+        # The compressor reserves the 8 bytes at the head of the point data for the
+        # offset to the LAZ chunk table, so the first chunk starts 8 bytes further on.
+        # (lazrs buffers, so its tell() lags behind that reservation.)
+        data_start = header_bytes + 8
+        offsets: dict[tuple, tuple[int, int]] = {}
+        chunked, written = [], 0
+        for node in postorder:
+            idx = keys[node]
+            if len(idx):
+                batch = np.ascontiguousarray(rec[idx])
+                comp.compress_many(np.frombuffer(batch, np.uint8))
+                comp.finish_current_chunk()                  # one LAZ chunk per node
+                chunked.append(node)
             else:
-                anc_off, anc_size = offsets.get(node, (0, 0))
-                rows.append((lvl, x, y, z, anc_off, anc_size, 0))
-        blobs.append(pack_entries(rows))
+                offsets[node] = (data_start, 0)              # structural node: no chunk
+            written += len(idx)
+        comp.done()
+        dest.close()
+        if written != len(xyz):
+            raise AssertionError(f"compressed {written:,} points, source has {len(xyz):,}")
 
-    # The root page lives inside a VLR: user_id 'copc', record_id 1000 (laspy's
-    # CopcHierarchyVlr.official_record_ids) and description 'EPT Hierarchy'; the
-    # shipped sample and PDAL's output both spell it that way.
-    with open(out, "r+b") as f:
-        f.seek(0, 2)
-        if f.tell() != hier_vlr_start:
-            raise AssertionError(f"hierarchy would land at {f.tell():,}, planned for "
-                                 f"{hier_vlr_start:,}")
-        f.write(vlr_header)
-        for blob in blobs:
-            f.write(blob)
-        f.seek(info_payload + 40)
-        f.write(struct.pack("<qq", page_pos[0], ENTRY.size * len(pages[0])))
+        # lazrs buffers, so the chunk table it just wrote is the only trustworthy
+        # record of where each chunk landed.  COPC wants one chunk per node, so table
+        # entry i is node i in write order, and the ranges follow by summing sizes.
+        table = _read_chunk_table(tmp, laz_bytes)
+        while table and table[-1][0] == 0:
+            table.pop()           # done() always closes one empty trailing chunk
+        if len(table) != len(chunked):
+            raise NotImplementedError(
+                f"lazrs closed {len(table)} LAZ chunks for {len(chunked)} nodes, but COPC needs "
+                f"one chunk per node.  chunk_size={chunk_size:,}: keep it at or below the lazrs "
+                f"batch size (50,000) so no node is split across chunks.")
+        at = data_start
+        for node, (_npoints, nbytes) in zip(chunked, table):
+            offsets[node] = (at, nbytes)
+            at += nbytes
+        point_data_end = at
+        # Prove the layout: the chunk table the file advertises must start exactly
+        # where the chunks end. This is how the shipped sample is laid out too.
+        # Newer lazrs builds record the advertised offset after the 4-byte
+        # num_chunks field, i.e. data_end (laz-perf) or data_end + 4 (lazrs).
+        with open(tmp, "rb") as fh:
+            fh.seek(header_bytes)
+            chunk_table_pos = struct.unpack("<q", fh.read(8))[0]
+        if chunk_table_pos not in (point_data_end, point_data_end + 4):
+            raise AssertionError(
+                f"chunks cover {data_start:,}..{point_data_end:,} but the file says the LAZ "
+                f"chunk table starts at {chunk_table_pos:,}")
+
+        # ---- hierarchy pages, root page in a VLR, then patch the info VLR -------
+        children: dict[tuple, list] = {}
+        for node in preorder:
+            lvl, x, y, z = node
+            if lvl:
+                children.setdefault((lvl - 1, x >> 1, y >> 1, z >> 1), []).append(node)
+        pages, subpages, links = paginate_tree(preorder, children, max_page_entries)
+
+        # Every position is knowable before writing anything: a page is just entries, the
+        # root page sits in the VLR payload at the current end of file, and child pages
+        # follow it back to back.
+        hier_vlr_start = tmp.stat().st_size
+        vlr_header = (struct.pack("<2s16sHH", b"\x00\x00", b"copc", 1000,
+                                  ENTRY.size * len(pages[0]))
+                      + b"EPT Hierarchy".ljust(32, b"\x00"))
+        page_pos = [hier_vlr_start + len(vlr_header)]
+        for i in range(1, len(pages)):
+            page_pos.append(page_pos[-1] + ENTRY.size * len(pages[i - 1]))
+
+        blobs = []
+        for index, page in enumerate(pages):
+            rows = []
+            for node in page:
+                lvl, x, y, z = node
+                if (index, node) in links:      # children live in another page
+                    kid = subpages[node]
+                    rows.append((lvl, x, y, z, page_pos[kid], ENTRY.size * len(pages[kid]), -1))
+                elif counts[node] > 0:
+                    off, size = offsets[node]
+                    rows.append((lvl, x, y, z, off, size, counts[node]))
+                else:
+                    anc_off, anc_size = offsets.get(node, (0, 0))
+                    rows.append((lvl, x, y, z, anc_off, anc_size, 0))
+            blobs.append(pack_entries(rows))
+
+        # The root page lives inside a VLR: user_id 'copc', record_id 1000 (laspy's
+        # CopcHierarchyVlr.official_record_ids) and description 'EPT Hierarchy'; the
+        # shipped sample and PDAL's output both spell it that way.
+        with open(tmp, "r+b") as f:
+            f.seek(0, 2)
+            if f.tell() != hier_vlr_start:
+                raise AssertionError(f"hierarchy would land at {f.tell():,}, planned for "
+                                     f"{hier_vlr_start:,}")
+            f.write(vlr_header)
+            for blob in blobs:
+                f.write(blob)
+            f.seek(info_payload + 40)
+            f.write(struct.pack("<qq", page_pos[0], ENTRY.size * len(pages[0])))
+
+        # All asserts passed: publish the finished file in one atomic step.
+        os.replace(tmp, out)
+    except BaseException:
+        try:
+            if not dest.closed:
+                dest.close()
+        finally:
+            tmp.unlink(missing_ok=True)
+        raise
 
     stats = {"points": len(xyz), "nodes": len(preorder), "levels": int(max(k[0] for k in keys)),
              "bytes": out.stat().st_size, "chunk_size": chunk_size,

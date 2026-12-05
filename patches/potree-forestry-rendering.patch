@@ -1,0 +1,174 @@
+diff --git a/src/PotreeRenderer.js b/src/PotreeRenderer.js
+index 9bc8445d..c90ff885 100644
+--- a/src/PotreeRenderer.js
++++ b/src/PotreeRenderer.js
+@@ -982,7 +982,7 @@ export class Renderer {
+ 						.find(a => a.name === attName);
+ 
+ 					let range = material.getRange(attName);
+-					if(!range){
++					if(!range && attExtra){
+ 						range = attExtra.range;
+ 					}
+ 
+@@ -990,14 +990,30 @@ export class Renderer {
+ 						range = [0, 1];
+ 					}
+ 
+-					let initialRange = attExtra.initialRange;
++					let initialRange = (attExtra && attExtra.initialRange) ? attExtra.initialRange : range;
+ 					let initialRangeSize = initialRange[1] - initialRange[0];
+ 
+ 					let globalRange = range;
+-					let globalRangeSize = globalRange[1] - globalRange[0];
++					let globalRangeSize = Math.max(0.00001, globalRange[1] - globalRange[0]);
++
++					let workerScale = 1;
++					let workerOffset = 0;
++
++					if(bufferAttribute !== undefined && bufferAttribute.potree){
++						if(bufferAttribute.potree.scale){
++							workerScale = 1 / bufferAttribute.potree.scale;
++						}
++
++						if(bufferAttribute.potree.offset !== undefined && bufferAttribute.potree.offset !== null){
++							workerOffset = bufferAttribute.potree.offset;
++						}
++					} else if (initialRangeSize !== 0) {
++						workerScale = initialRangeSize;
++						workerOffset = initialRange[0];
++					}
+ 
+-					let scale = initialRangeSize / globalRangeSize;
+-					let offset = -(globalRange[0] - initialRange[0]) / initialRangeSize;
++					let scale = workerScale / globalRangeSize;
++					let offset = (workerOffset - globalRange[0]) / workerScale;
+ 
+ 					scale = Number.isNaN(scale) ? 1 : scale;
+ 					offset = Number.isNaN(offset) ? 0 : offset;
+diff --git a/src/Potree_update_visibility.js b/src/Potree_update_visibility.js
+index 4310afbe..09aad993 100644
+--- a/src/Potree_update_visibility.js
++++ b/src/Potree_update_visibility.js
+@@ -60,9 +60,9 @@ export function updateVisibilityStructures(pointclouds, camera, renderer) {
+ 		
+ 		// use close near plane for frustum intersection
+ 		let frustumCam = camera.clone();
+-		frustumCam.near = Math.min(camera.near, 0.1);
++		frustumCam.near = Math.min(camera.near, 0.05);
+ 		frustumCam.updateProjectionMatrix();
+-		let proj = camera.projectionMatrix;
++		let proj = frustumCam.projectionMatrix;
+ 
+ 		let fm = new THREE.Matrix4().multiply(proj).multiply(viewI).multiply(world);
+ 		frustum.setFromProjectionMatrix(fm);
+diff --git a/src/materials/ClassificationScheme.js b/src/materials/ClassificationScheme.js
+index 63b58734..bcf47907 100644
+--- a/src/materials/ClassificationScheme.js
++++ b/src/materials/ClassificationScheme.js
+@@ -6,7 +6,7 @@ export const ClassificationScheme = {
+ 	DEFAULT: {
+ 		0:       { visible: true, name: 'never classified'  , color: [0.5,  0.5,  0.5,  1.0] },
+ 		1:       { visible: true, name: 'unclassified'      , color: [0.5,  0.5,  0.5,  1.0] },
+-		2:       { visible: true, name: 'ground'            , color: [0.63, 0.32, 0.18, 1.0] },
++		2:       { visible: true, name: 'ground'            , color: [0.48, 0.27, 0.14, 1.0] },
+ 		3:       { visible: true, name: 'low vegetation'    , color: [0.0,  1.0,  0.0,  1.0] },
+ 		4:       { visible: true, name: 'medium vegetation' , color: [0.0,  0.8,  0.0,  1.0] },
+ 		5:       { visible: true, name: 'high vegetation'   , color: [0.0,  0.6,  0.0,  1.0] },
+diff --git a/src/materials/shaders/pointcloud.vs b/src/materials/shaders/pointcloud.vs
+index 7104037e..01bb44a1 100644
+--- a/src/materials/shaders/pointcloud.vs
++++ b/src/materials/shaders/pointcloud.vs
+@@ -523,9 +523,32 @@ vec3 getSourceID(){
+ 	return texture2D(gradient, vec2(w,1.0 - w)).rgb;
+ }
+ 
++vec3 hsv2rgb_tree(vec3 c) {
++	vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
++	vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
++	return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
++}
++
+ vec3 getStemcls(){
+-	float w = mod(aExtra, 10.0) / 10.0;
+-	return texture2D(gradient, vec2(w, 1.0 - w)).rgb;
++	#if defined color_type_tree_id || defined color_type_treeID
++		// In datasets where tree_id is 0-indexed (-1 = ground, 0 = tree 1)
++		if (aExtra < 0.0 || (aExtra == 0.0 && classification == 2.0)) {
++			return vec3(0.48, 0.27, 0.14); // Rich earthy brown ground
++		}
++		float tid = aExtra + 1.0;
++	#else
++		// itc / stemcls is 1-indexed (0 = ground, 1 = tree 1)
++		if (classification == 2.0 || aExtra <= 0.0) {
++			return vec3(0.48, 0.27, 0.14); // Rich earthy brown ground
++		}
++		float tid = aExtra;
++	#endif
++	// Distribute tree hues using golden ratio stepping over [45°, 375°] mod 360°,
++	// completely skipping the brown/mud hue band [15° - 45°].
++	// Every tree ID gets a unique, vibrant, permanent color. ZERO trees are brown.
++	float t = fract(tid * 0.61803398875);
++	float hue = mod(45.0 + t * 330.0, 360.0) / 360.0;
++	return hsv2rgb_tree(vec3(hue, 0.88, 0.96));
+ }
+ 
+ vec3 getCompositeColor(){
+@@ -686,6 +709,10 @@ vec3 getColor(){
+ 		color = getStemcls();
+ 	#elif defined color_type_treefilter
+ 		color = getStemcls();
++	#elif defined color_type_tree_id
++		color = getStemcls();
++	#elif defined color_type_treeID
++		color = getStemcls();
+ 	#else 
+ 		#ifdef discrete_colors
+ 			color = getDiscrete().rgb;
+diff --git a/src/utils.js b/src/utils.js
+index e71c6039..068833f7 100644
+--- a/src/utils.js
++++ b/src/utils.js
+@@ -410,6 +410,10 @@ export class Utils {
+ 			pickParams.pickClipped = params.pickClipped;
+ 		}
+ 
++		if(params.pickWindowSize){
++			pickParams.pickWindowSize = params.pickWindowSize;
++		}
++
+ 		pickParams.x = mouse.x;
+ 		pickParams.y = renderer.domElement.clientHeight - mouse.y;
+ 
+diff --git a/src/viewer/viewer.js b/src/viewer/viewer.js
+index 1d655e28..748d7ca8 100644
+--- a/src/viewer/viewer.js
++++ b/src/viewer/viewer.js
+@@ -1752,22 +1752,22 @@ export class Viewer extends EventDispatcher{
+ 			const tEnd = performance.now();
+ 
+ 			if(result.lowestSpacing !== Infinity){
+-				let near = result.lowestSpacing * 10.0;
+ 				let far = -this.getBoundingBox().applyMatrix4(camera.matrixWorldInverse).min.z;
+ 
+ 				far = Math.max(far * 1.5, 10000);
+-				near = Math.min(100.0, Math.max(0.01, near));
++				// Use close near plane (5cm max) so points close to the camera are never sliced off
++				let near = Math.min(0.05, Math.max(0.01, result.lowestSpacing * 0.05));
+ 				near = Math.min(near, closestImage);
+ 				far = Math.max(far, near + 10000);
+ 
+-				if(near === Infinity){
+-					near = 0.1;
++				if(near === Infinity || isNaN(near) || near <= 0){
++					near = 0.05;
+ 				}
+ 				
+ 				camera.near = near;
+ 				camera.far = far;
+ 			}else{
+-				// don't change near and far in this case
++				camera.near = 0.05;
+ 			}
+ 
+ 			if(this.scene.cameraMode == CameraMode.ORTHOGRAPHIC) {

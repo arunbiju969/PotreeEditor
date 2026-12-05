@@ -84,3 +84,8 @@ tree8793_ff3d.npz
 tree8793_merge_preview*.png
 itc_ramp_check.png
 tools/
+
+# Atomic-writer scratch files: copc_writer writes <out>.tmp before os.replace,
+# potree2_patch snapshots octree.bin.bak (plus a .staging pid file during copy).
+*.tmp
+*.bak
