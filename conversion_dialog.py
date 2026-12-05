@@ -137,10 +137,18 @@ def find_potree_converter(base_dir: Optional[str] = None) -> Optional[str]:
     for root in search_roots:
         for rel in relative_candidates:
             cand = os.path.join(root, rel)
-            if os.path.isfile(cand):
-                if sys.platform != "win32" and not os.access(cand, os.X_OK):
+            if not os.path.isfile(cand):
+                continue
+            if sys.platform == "win32":
+                # os.X_OK is meaningless on Windows (any file reports
+                # executable), so a stray Linux ELF in tools/ would be
+                # returned and fail with WinError 193. Require a Windows
+                # executable extension instead.
+                if not cand.lower().endswith((".exe", ".bat", ".cmd")):
                     continue
-                return os.path.abspath(cand)
+            elif not os.access(cand, os.X_OK):
+                continue
+            return os.path.abspath(cand)
 
     return None
 

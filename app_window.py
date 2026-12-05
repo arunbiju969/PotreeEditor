@@ -549,9 +549,15 @@ class EditHistoryDialog(QDialog):
                 if e.get("db_edit_id") != edit_id and (target_itc is None or e.get("target_itc") != target_itc)
             ]
             parent.refresh_staged_edits_table()
-            parent._run_js("window.reloadCurrentPointCloud();")
             if target_itc:
-                parent._run_js(f"window.viewTreeById({target_itc});")
+                # One awaited script: reloadCurrentPointCloud ends with
+                # viewer.zoomTo(pc); firing viewTreeById unawaited in parallel
+                # let the zoom land AFTER the tree camera placement.
+                parent._run_js(
+                    "(async () => { await window.reloadCurrentPointCloud();"
+                    f" window.viewTreeById({target_itc}); }})();")
+            else:
+                parent._run_js("window.reloadCurrentPointCloud();")
 
             parent.log_console("OCTREE", f"✓ Reverted {rev_pts:,} points in octree.bin for Edit #{edit_id}.", level="success")
             parent.log_console("DB", f"✓ Marked Edit #{edit_id} as reverted in settings.db.", level="success")
@@ -4397,13 +4403,17 @@ class MainWindow(QMainWindow):
                 self.log_console("OCTREE", f"✓ Patched octree.bin: {pts_changed:,} points modified across ({', '.join(res.get('touched_attributes', []))}).", level="success")
                 self.log_console("DB", f"✓ Logged transaction #{db_id} to settings.db history.", level="success")
                 self.log_console("VIEWPORT", f"✓ Reloaded 3D octree point cloud.", level="success")
-                self._run_js("window.reloadCurrentPointCloud();")
-                # Refresh the tree view
+                # Refresh the tree view — chained behind the reload in one
+                # awaited script so zoomTo(pc) cannot land after the camera.
                 if is_target_included:
-                    self._run_js(f"window.viewTreeById({itc});")
+                    tree_js = f"window.viewTreeById({itc});"
                 elif id_map:
                     first_id = list(id_map.values())[0]
-                    self._run_js(f"window.viewTreeById({first_id});")
+                    tree_js = f"window.viewTreeById({first_id});"
+                else:
+                    tree_js = ""
+                self._run_js(
+                    f"(async () => {{ await window.reloadCurrentPointCloud(); {tree_js} }})();")
 
                 if hasattr(self, "btn_confirm_segmentation"):
                     self.btn_confirm_segmentation.setEnabled(False)
@@ -5085,8 +5095,14 @@ class MainWindow(QMainWindow):
                                 self.manager.clear_tree_cache(int(a_id))
                                 self._run_js(f"if (window.invalidateTreeCache) window.invalidateTreeCache({int(a_id)});")
                             self.manager.sync_tree_edits_from_db(self.settings_store)
-                            self._run_js(f"window.viewTreeById({target_itc});")
-                        self._run_js("window.reloadCurrentPointCloud();")
+                        if target_itc:
+                            # reload first, tree camera second — one awaited
+                            # script (the old order let zoomTo overwrite it).
+                            self._run_js(
+                                "(async () => { await window.reloadCurrentPointCloud();"
+                                f" window.viewTreeById({target_itc}); }})();")
+                        else:
+                            self._run_js("window.reloadCurrentPointCloud();")
                         self.status_bar.showMessage(f"Reverted octree edit for Tree #{target_itc}", 6000)
                     except Exception as e:
                         QMessageBox.critical(self, "Revert Failed", f"Failed to revert octree edit:\n\n{e}")

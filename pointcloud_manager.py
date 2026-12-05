@@ -1484,6 +1484,29 @@ class PointCloudManager:
         }
 
     @_synchronized
+    def _guard_full_read(self):
+        """D1 guard: raise before escalating to a full in-RAM read of a cloud
+        larger than `max_full_read_points` (shared by get_all_points and
+        export_tree_points so neither OOMs on 200M+-point tracts)."""
+        if not self.las_path:
+            return
+        hdr_total = None
+        if self.header_info:
+            hdr_total = self.header_info.get("total_points")
+        if hdr_total is None:
+            try:
+                with laspy.open(self.las_path) as probe:
+                    hdr_total = probe.header.point_count
+            except Exception:
+                hdr_total = None
+        if hdr_total is not None and hdr_total > self.max_full_read_points:
+            raise ValueError(
+                f"Refusing full in-memory read of {self.las_path}: "
+                f"{hdr_total:,} points exceeds max_full_read_points={self.max_full_read_points:,}. "
+                "Use per-tree/streaming queries (get_tree_points) or raise "
+                "manager.max_full_read_points explicitly."
+            )
+
     def get_all_points(self, max_display_points: int = 2_000_000) -> Optional[Dict[str, Any]]:
         """
         Retrieve points in the current point cloud dataset for visualization
@@ -1497,22 +1520,7 @@ class PointCloudManager:
             # D1: point-count guard — refuse to escalate to a full in-RAM read
             # for clouds above max_full_read_points (a full float64 x/y/z
             # materialization of 200M+ points is ~3-4 GB and OOMs the process).
-            hdr_total = None
-            if self.header_info:
-                hdr_total = self.header_info.get("total_points")
-            if hdr_total is None:
-                try:
-                    with laspy.open(self.las_path) as probe:
-                        hdr_total = probe.header.point_count
-                except Exception:
-                    hdr_total = None
-            if hdr_total is not None and hdr_total > self.max_full_read_points:
-                raise ValueError(
-                    f"Refusing full in-memory read of {self.las_path}: "
-                    f"{hdr_total:,} points exceeds max_full_read_points={self.max_full_read_points:,}. "
-                    "Use per-tree/streaming queries (get_tree_points) or raise "
-                    "manager.max_full_read_points explicitly."
-                )
+            self._guard_full_read()
             self.load_las(self.las_path)
 
         if self.las_data is None:
@@ -2281,6 +2289,9 @@ class PointCloudManager:
         """
         if is_all_points or itc_value <= 0:
             if self.las_data is None and self.las_path:
+                # D1: same point-count guard as get_all_points — an
+                # all-points export of a 200M-pt tract must not OOM the app.
+                self._guard_full_read()
                 self.load_las(self.las_path)
             if self.las_data is None:
                 return 0
