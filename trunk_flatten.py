@@ -321,3 +321,45 @@ def slice_by_bands(points: np.ndarray, band=1.0, ground=0.0, grid_size=0.05,
             })
         lo = hi
     return bands
+
+def build_circle_stack(points: np.ndarray, band: float = 1.0,
+                       rmin: float = 0.0, rmax: float = 1e9,
+                       min_intensity: float = 0, grid_size: float = 0.05,
+                       ground=None):
+    """The shared trunk pipeline: intensity filter → slab slicing → branch
+    detection → radius window.
+
+    Single source of truth for the sequence that used to exist in three
+    near-identical copies (CircleStackWorker, trunk_viewer._serve_points and
+    the editor's reconstruction tab) — those drifted silently, so the fix is
+    structural, not cosmetic.
+
+    Returns ``(bands, filtered_points, axis)``:
+      bands            per-slab dicts (slice_by_bands + detect_branches flags,
+                       radius-filtered to [rmin, rmax]; slabs without a fitted
+                       circle are kept so the caller can still show them)
+      filtered_points  (N,3)/(N,4) after the intensity cut (N=0 when empty)
+      axis             PCA long-axis as a list, or None for degenerate input
+    ``bands`` is empty when the input is degenerate or no slab survived.
+    """
+    pts = np.asarray(points, dtype=np.float64)
+    if pts.ndim != 2 or len(pts) == 0:
+        return [], pts, None
+    if min_intensity and pts.shape[1] > 3:
+        pts = pts[pts[:, 3] >= min_intensity]
+    if len(pts) == 0:
+        return [], pts, None
+    # slice_by_bands clamps non-positive bands itself; keep the guard here too
+    # so callers that log `band` see the same value that was used.
+    band = max(0.05, float(band))
+    bands = slice_by_bands(pts, band=band, ground=ground,
+                           grid_size=grid_size, min_intensity=0)
+    if not bands:
+        return [], pts, None
+    bands = detect_branches(bands)
+    bands = [b for b in bands
+             if not b.get("circle_world")
+             or (rmin <= b["circle_world"]["radius"] <= rmax)]
+    flat = flatten_to_plane(pts[:, :3])
+    axis = [float(x) for x in flat["axis"]] if flat else None
+    return bands, pts, axis

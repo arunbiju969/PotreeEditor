@@ -259,24 +259,17 @@ class CircleStackWorker(QThread):
 
     def run(self):
         try:
-            from trunk_flatten import slice_by_bands, flatten_to_plane
+            from trunk_flatten import build_circle_stack
             pts = self.manager.get_trunk_points(self.itc, with_intensity=True)
             if pts is None or len(pts) == 0:
                 self.finished.emit({"itc": self.itc, "bands": [], "axis": None})
                 return
-            # Drop weak returns (intensity < 15000) before fitting, same as 2D view.
-            if pts.shape[1] > 3:
-                pts = pts[pts[:, 3] >= 15000]
-            if len(pts) == 0:
-                self.finished.emit({"itc": self.itc, "bands": [], "axis": None})
-                return
-            flat = flatten_to_plane(pts[:, :3])
-            bands = slice_by_bands(pts, band=self.band, ground=None, grid_size=0.05, min_intensity=0)
-            from trunk_flatten import detect_branches
-            bands = detect_branches(bands)
-            bands = [b for b in bands if not b.get("circle_world")
-                     or (self.rmin <= b["circle_world"]["radius"] <= self.rmax)]
-            axis = flat["axis"].tolist() if flat else None
+            # One shared pipeline (intensity cut → slabs → branches → radius
+            # window); the standalone viewer calls the same function, so the
+            # two can no longer drift apart.
+            bands, _kept, axis = build_circle_stack(
+                pts, band=self.band, rmin=self.rmin, rmax=self.rmax,
+                min_intensity=15000)
             self.finished.emit({"itc": self.itc, "bands": bands, "axis": axis})
         except Exception as e:
             self.error.emit(str(e))

@@ -19,7 +19,7 @@ from urllib.parse import urlparse, parse_qs
 import numpy as np
 import laspy
 
-from trunk_flatten import flatten_to_plane, find_dense_part, dense_centroid, slice_by_bands
+from trunk_flatten import build_circle_stack
 
 PAGE = r"""<!doctype html><html><head><meta charset="utf-8"><title>Trunk 2D points + circle</title>
 <style>
@@ -260,45 +260,49 @@ class _Handler(BaseHTTPRequestHandler):
         if not src:
             self._json({"error": "no cloud loaded (open a cloud in the editor, or start with --las)"})
             return
-        try:
-            pts = _trunk_points_from_las(src, itc, with_intensity=True)
-        except Exception as e:
-            self._json({"error": f"read {os.path.basename(src)}: {e}"})
-            return
+        # Prefer the editor's synchronized query when the manager is serving
+        # the SAME file (it owns the sidecar indexes and the lock); the local
+        # reader remains the standalone --las fallback.
+        pts = None
+        mgr = self.manager
+        if mgr is not None and hasattr(mgr, "get_trunk_points"):
+            try:
+                mgr_path = getattr(mgr, "las_path", None)
+                if mgr_path and os.path.abspath(mgr_path) == os.path.abspath(src):
+                    pts = mgr.get_trunk_points(itc, with_intensity=True)
+            except Exception:
+                pts = None
+        if pts is None:
+            try:
+                pts = _trunk_points_from_las(src, itc, with_intensity=True)
+            except Exception as e:
+                self._json({"error": f"read {os.path.basename(src)}: {e}"})
+                return
         if pts is None or len(pts) == 0:
             self._json({"error": f"tree {itc}: no trunk (wood) points in {os.path.basename(src)}"})
             return
-        # Drop weak returns (intensity < 15000) before slicing / circle fitting.
+        # Shared pipeline (same function CircleStackWorker uses): weak-return
+        # cut, slab slicing with a clamped band, branch detection, radius window.
         MIN_INT = 15000
-        if pts.shape[1] > 3:
-            pts = pts[pts[:, 3] >= MIN_INT]
-        if len(pts) == 0:
+        band = max(0.05, _query_float(self, "band") or 1.0)
+        rmin = _query_float(self, "rmin")
+        rmax = _query_float(self, "rmax") or 1e9
+        bands, kept, axis = build_circle_stack(
+            pts, band=band, rmin=rmin, rmax=rmax, min_intensity=MIN_INT)
+        if len(kept) == 0:
             self._json({"error": f"tree {itc}: no points with intensity >= {MIN_INT}"})
             return
-        # Clamp the slab height: a negative/zero band makes slice_by_bands'
-        # `lo += band` loop never terminate and hangs the handler thread.
-        band = max(0.05, _query_float(self, "band") or 1.0)
-        bands = slice_by_bands(pts, band=band,
-                               ground=None, grid_size=0.05, min_intensity=0)
         if not bands:
             self._json({"error": f"tree {itc}: degenerate points"})
             return
-        from trunk_flatten import detect_branches
-        bands = detect_branches(bands)
-        # Exclude circles whose radius is outside [rmin, rmax].
-        rmin = _query_float(self, "rmin")
-        rmax = _query_float(self, "rmax") or 1e9
-        bands = [b for b in bands if not b.get("circle_world")
-                 or (rmin <= b["circle_world"]["radius"] <= rmax)]
-        flat = flatten_to_plane(pts[:, :3])
-        imin = float(pts[:, 3].min()) if pts.shape[1] > 3 else 0.0
-        imax = float(pts[:, 3].max()) if pts.shape[1] > 3 else 1.0
+        imin = float(kept[:, 3].min()) if kept.shape[1] > 3 else 0.0
+        imax = float(kept[:, 3].max()) if kept.shape[1] > 3 else 1.0
         self._json({
             "itc": itc,
-            "n_total": int(len(pts)),
-            "top": float(pts[:, 2].max()),
+            "n_total": int(len(kept)),
+            "top": float(kept[:, 2].max()),
             "int_min": imin, "int_max": imax,
-            "axis": [float(x) for x in flat["axis"]] if flat else None,
+            "axis": axis,
             "bands": bands,
         })
 
