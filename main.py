@@ -165,7 +165,12 @@ def main():
                 las_arg = sys.argv[i + 1]
                 sys.argv = sys.argv[:i] + sys.argv[i + 2:]
         trunk_viewer = TrunkViewerServer(manager=manager, las_path=las_arg, port=8190)
-        trunk_viewer.start()
+        try:
+            trunk_viewer.start()
+        except RuntimeError as e:
+            # An occupied port range must not prevent the editor from launching.
+            print(f"[TrunkViewer] disabled: {e}")
+            trunk_viewer = None
         sys.argv = [a for a in sys.argv if a != "--trunk-viewer"]
 
     # Launch PyQt6 Application

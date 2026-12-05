@@ -275,7 +275,10 @@ class _Handler(BaseHTTPRequestHandler):
         if len(pts) == 0:
             self._json({"error": f"tree {itc}: no points with intensity >= {MIN_INT}"})
             return
-        bands = slice_by_bands(pts, band=_query_float(self, "band") or 1.0,
+        # Clamp the slab height: a negative/zero band makes slice_by_bands'
+        # `lo += band` loop never terminate and hangs the handler thread.
+        band = max(0.05, _query_float(self, "band") or 1.0)
+        bands = slice_by_bands(pts, band=band,
                                ground=None, grid_size=0.05, min_intensity=0)
         if not bands:
             self._json({"error": f"tree {itc}: degenerate points"})
@@ -326,7 +329,20 @@ class TrunkViewerServer:
     def start(self):
         _Handler.manager = self.manager
         _Handler.las_path = self.las_path
-        self.httpd = ThreadingHTTPServer(("127.0.0.1", self.port), _Handler)
+        # Port fallback scan (same pattern as HybridServer): an occupied 8190
+        # must not prevent the app from launching.
+        last_err = None
+        for p in range(self.port, self.port + 20):
+            try:
+                self.httpd = ThreadingHTTPServer(("127.0.0.1", p), _Handler)
+                self.port = p
+                break
+            except OSError as e:
+                last_err = e
+                continue
+        if self.httpd is None:
+            raise RuntimeError(
+                f"TrunkViewer: could not bind ports {self.port}-{self.port + 19}: {last_err}")
         self.httpd.daemon_threads = True
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         print(f"[TrunkViewer] 2D points+circle viewer at http://127.0.0.1:{self.port}/")

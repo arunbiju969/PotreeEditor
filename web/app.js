@@ -385,10 +385,16 @@ window.updateIndexingStatus = function(data) {
 };
 
 // Single POST helper: awaits, checks res.ok, throws with the endpoint name.
+// The bridge requires the per-session token (injected into index.html by the
+// Python server) on every /api/* call — see server.py HybridRequestHandler.
+function bridgeHeaders(extra) {
+    return Object.assign({ 'X-PotreeEdit-Token': window.__POTREEEDIT_TOKEN__ || '' }, extra || {});
+}
+
 async function postJSON(url, body) {
     const res = await fetch(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: bridgeHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify(body)
     });
     if (!res.ok) {
@@ -904,7 +910,7 @@ window.setCrownPolygons = function (payload) {
 
 window.loadCrownPolygonsFromServer = async function () {
     try {
-        const res = await fetch('/api/crowns');
+        const res = await fetch('/api/crowns', { headers: bridgeHeaders() });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const data = await res.json();
         window.setCrownPolygons(data);
@@ -3758,7 +3764,7 @@ async function prefetchTree(itcValue, hintX, hintY) {
         if (hintY !== undefined && hintY !== null) payload.y = Number(hintY);
         const res = await fetch('/api/get_tree', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: bridgeHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify(payload)
         });
         if (res.ok) {
@@ -3853,7 +3859,7 @@ window.viewTreeById = async function (itcValue, hintX, hintY, radius, neighborMo
 
             const res = await fetch(ep, {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: bridgeHeaders({ 'Content-Type': 'application/json' }),
                 body: JSON.stringify(payload)
             });
             if (!res.ok) throw new Error(`${ep} -> HTTP ${res.status}`);

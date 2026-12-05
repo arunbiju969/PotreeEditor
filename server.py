@@ -12,22 +12,37 @@ import sys
 import time
 import json
 import re
+import secrets
 import mimetypes
 from http.server import HTTPServer, BaseHTTPRequestHandler
 import socketserver
 import threading
-from typing import Optional, Dict, Any, Callable
+from typing import Optional, Dict, Any, Callable, List, Union
 from urllib.parse import urlparse, unquote
 
 from pointcloud_manager import PointCloudManager
 
+# Largest POST body accepted (JSON control messages; polygon point lists for
+# very large lasso selections can reach a few MB).
+MAX_POST_BYTES = 256 * 1024 * 1024
+
 
 class HybridRequestHandler(BaseHTTPRequestHandler):
+    # HTTP/1.1 enables keep-alive: one TCP connection serves many octree
+    # range requests instead of one connect+thread per chunk. Every response
+    # below therefore carries an exact Content-Length.
+    protocol_version = "HTTP/1.1"
+
     potree_root: str = ""
     web_root: str = ""
     pointcloud_routes: Dict[str, str] = {}  # alias -> directory path
     manager: Optional[PointCloudManager] = None
     on_event_callback: Optional[Callable[[str, Any], None]] = None
+    # Security (2026-12-04 lockdown): per-session bearer token injected into
+    # index.html, plus an Origin/Host allowlist so no foreign page — and no
+    # DNS-rebinding host — can read or mutate the bridge.
+    auth_token: str = ""
+    allowed_origins: set = set()
 
     def _notify_event(self, event_name: str, data: Any):
         if self.on_event_callback:
@@ -40,18 +55,92 @@ class HybridRequestHandler(BaseHTTPRequestHandler):
         # Suppress routine GET logging to keep terminal output clean
         pass
 
-    def send_cors_headers(self):
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Range, Content-Type, Accept")
-        self.send_header("Access-Control-Expose-Headers", "Content-Range, Content-Length, Accept-Ranges")
+    # ------------------------------------------------------------------ #
+    # Security helpers
+    # ------------------------------------------------------------------ #
+    def _send_json(self, obj: Any, status: int = 200):
+        """Send a JSON response with an exact Content-Length (HTTP/1.1)."""
+        try:
+            body = json.dumps(obj).encode("utf-8")
+        except (TypeError, ValueError):
+            body = json.dumps({"error": "response not serializable"}).encode("utf-8")
+            status = 500
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _guard_request(self) -> bool:
+        """Host + Origin allowlist. Returns True when the request may proceed.
+
+        - Host must be a loopback name: blocks DNS-rebinding pages whose
+          origin resolves to 127.0.0.1 but present a foreign Host header.
+        - Origin (sent by browsers on fetch/XHR, including same-origin POST)
+          must be one of this server's own origins: blocks every foreign page.
+        """
+        host = (self.headers.get("Host") or "").split(":")[0].lower()
+        if host and host not in ("127.0.0.1", "localhost", "[::1]"):
+            self._send_json({"error": "forbidden host"}, 403)
+            return False
+        origin = self.headers.get("Origin")
+        if origin is not None and origin not in self.allowed_origins:
+            self._send_json({"error": "forbidden origin"}, 403)
+            return False
+        return True
+
+    def _check_auth(self) -> bool:
+        """Bearer-token gate for /api/* — the page receives the token via the
+        script injected into index.html; anything else gets a 401."""
+        if not self._guard_request():
+            return False
+        token = self.headers.get("X-PotreeEdit-Token")
+        if not token or token != self.auth_token:
+            self._send_json({"error": "unauthorized"}, 401)
+            return False
+        return True
+
+    @staticmethod
+    def _safe_join(base: str, rel: str) -> Optional[str]:
+        """Join `rel` under `base` and verify the resolved real path stays
+        inside it. Resolves symlinks and '..' (including percent-encoded
+        variants, since `rel` is unquoted by the caller); returns None on
+        escape. This replaces the old pre-unquote '/../' substring check."""
+        base_real = os.path.realpath(base)
+        candidate = os.path.realpath(os.path.join(base_real, rel))
+        if candidate == base_real or candidate.startswith(base_real + os.sep):
+            return candidate
+        return None
+
+    def _send_not_found(self):
+        # Generic body: never echo filesystem paths back to the client.
+        body = b"404 Not Found"
+        self.send_response(404)
+        self.send_header("Content-Type", "text/plain")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_OPTIONS(self):
-        self.send_response(204)
-        self.send_cors_headers()
+        # No CORS headers anywhere: the viewer page is same-origin, so a
+        # preflight from a foreign page must simply fail.
+        self.send_response(405)
+        self.send_header("Content-Length", "0")
         self.end_headers()
 
     def do_GET(self):
+        try:
+            self._handle_get()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except Exception as e:
+            print(f"[HybridRequestHandler] GET error on {self.path}: {e}")
+            try:
+                self._send_json({"error": "internal server error", "detail": str(e)}, 500)
+            except Exception:
+                pass
+
+    def _handle_get(self):
         raw_url = self.path
         if "/../" in raw_url:
             # If relative paths were appended across query strings:
@@ -65,50 +154,50 @@ class HybridRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(raw_url)
         path = unquote(parsed.path)
 
-        # 1. API Status
+        if not self._guard_request():
+            return
+
+        # 1. API Status (token-gated: not called by the app's own JS)
         if path == "/api/status":
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_cors_headers()
-            self.end_headers()
+            if not self._check_auth():
+                return
             status = {
                 "active_las": self.manager.las_path if self.manager else None,
                 "has_unsaved": self.manager.has_unsaved_changes if self.manager else False,
                 "selected_count": len(self.manager.selected_indices) if (self.manager and self.manager.selected_indices is not None) else 0,
                 "staged_count": len(self.manager.staged_edits) if self.manager else 0,
-                "staged_edits": self.manager.staged_edits if self.manager else [],
+                "staged_edits": self.manager.get_staged_edits() if self.manager else [],
                 "indexing": self.manager.get_indexing_status() if self.manager else None
             }
-            self.wfile.write(json.dumps(status).encode("utf-8"))
-            return
+            return self._send_json(status)
 
         if path == "/api/crowns":
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_cors_headers()
-            self.end_headers()
+            if not self._check_auth():
+                return
             payload = (
                 self.manager.crown_polygons
                 if (self.manager and self.manager.crown_polygons is not None)
                 else {"crowns": [], "origin": [0, 0, 0], "summary": {"count": 0}}
             )
-            self.wfile.write(json.dumps(payload).encode("utf-8"))
-            return
+            return self._send_json(payload)
 
         # 2. Web UI files (e.g. /, /index.html, /app.js, /style.css)
         if path == "/" or path == "/index.html":
-            file_path = os.path.join(self.web_root, "index.html")
-            return self._serve_file(file_path)
+            return self._serve_index()
         elif path.startswith("/web/"):
             rel = path[len("/web/"):]
-            file_path = os.path.join(self.web_root, rel)
+            file_path = self._safe_join(self.web_root, rel)
+            if file_path is None:
+                return self._send_not_found()
             return self._serve_file(file_path)
 
-        # 3. Potree core assets (/build/..., /libs/..., /resources/...)
+        # 3. Potree core assets (/build/..., /libs/..., /resources/..., /src/...)
         for prefix in ["/build/", "/libs/", "/resources/", "/src/"]:
             if path.startswith(prefix):
                 rel = path.lstrip("/")
-                file_path = os.path.join(self.potree_root, rel)
+                file_path = self._safe_join(self.potree_root, rel)
+                if file_path is None:
+                    return self._send_not_found()
                 return self._serve_file(file_path)
 
         # 4. Point cloud routes (/clouds/<alias>/...)
@@ -118,25 +207,80 @@ class HybridRequestHandler(BaseHTTPRequestHandler):
             rel_file = parts[1] if len(parts) > 1 else ""
             if alias in self.pointcloud_routes:
                 base_dir = self.pointcloud_routes[alias]
-                file_path = os.path.join(base_dir, rel_file)
-                return self._serve_file(file_path)
+                file_path = self._safe_join(base_dir, rel_file)
+                if file_path is None:
+                    return self._send_not_found()
+                return self._serve_file(file_path, no_store=True)
 
         # Not found
-        self.send_response(404)
-        self.send_cors_headers()
+        self._send_not_found()
+
+    def _serve_index(self):
+        """Serve index.html with the per-session bridge token injected.
+
+        The token is unguessable by any foreign page; the app's own page
+        receives it inline and attaches it as X-PotreeEdit-Token on every
+        /api/* call (see web/app.js postJSON)."""
+        file_path = os.path.join(self.web_root, "index.html")
+        if not os.path.isfile(file_path):
+            return self._send_not_found()
+        with open(file_path, "rb") as f:
+            html = f.read()
+        inject = (
+            '<script>window.__POTREEEDIT_TOKEN__ = '
+            + json.dumps(self.auth_token) + ';</script>'
+        ).encode("utf-8")
+        marker = b"<head>"
+        if marker in html:
+            html = html.replace(marker, marker + inject, 1)
+        else:
+            html = inject + html
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(html)))
+        self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
         self.end_headers()
-        self.wfile.write(b"404 Not Found")
+        self.wfile.write(html)
 
     def do_POST(self):
+        try:
+            self._handle_post()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except Exception as e:
+            print(f"[HybridRequestHandler] POST error on {self.path}: {e}")
+            try:
+                self._send_json({"error": "internal server error", "detail": str(e)}, 500)
+            except Exception:
+                pass
+
+    def _handle_post(self):
         parsed = urlparse(self.path)
         path = parsed.path
 
-        content_length = int(self.headers.get("Content-Length", 0))
-        body = self.rfile.read(content_length).decode("utf-8") if content_length > 0 else "{}"
+        if not self._guard_request():
+            return
+        if not path.startswith("/api/"):
+            return self._send_not_found()
+        if not self._check_auth():
+            return
+
+        # Bounded body read; malformed sizes/JSON are 400s, not dead threads.
         try:
-            data = json.loads(body)
+            content_length = int(self.headers.get("Content-Length", 0))
+        except (TypeError, ValueError):
+            return self._send_json({"error": "invalid Content-Length"}, 400)
+        if content_length < 0:
+            return self._send_json({"error": "invalid Content-Length"}, 400)
+        if content_length > MAX_POST_BYTES:
+            return self._send_json({"error": "payload too large"}, 413)
+        body = self.rfile.read(content_length) if content_length > 0 else b"{}"
+        try:
+            data = json.loads(body.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("JSON body must be an object")
         except Exception:
-            data = {}
+            return self._send_json({"error": "malformed JSON body"}, 400)
 
         result = {}
 
@@ -233,14 +377,25 @@ class HybridRequestHandler(BaseHTTPRequestHandler):
             val = data.get("value")
             count = 0
             if self.manager:
-                if action == "assign_itc":
-                    count = self.manager.assign_itc(int(val))
-                elif action == "set_classification":
-                    count = self.manager.set_classification(int(val))
-                elif action == "mark_noise":
-                    count = self.manager.mark_as_noise(noise_itc=int(val) if val else 9999)
-                elif action == "delete":
-                    count = self.manager.delete_selected_points()
+                # Coerce BEFORE dispatch: attribute access on the manager
+                # would otherwise raise AttributeError past the 400 guard.
+                try:
+                    ival = None if action == "delete" else int(val)
+                except (TypeError, ValueError):
+                    return self._send_json({"error": "value must be numeric"}, 400)
+                try:
+                    if action == "assign_itc":
+                        count = self.manager.assign_itc(ival)
+                    elif action == "set_classification":
+                        count = self.manager.set_classification(ival)
+                    elif action == "mark_noise":
+                        count = self.manager.mark_as_noise(noise_itc=ival if val else 9999)
+                    elif action == "delete":
+                        count = self.manager.delete_selected_points()
+                    else:
+                        return self._send_json({"error": f"unknown action: {action!r}"}, 400)
+                except (TypeError, ValueError):
+                    return self._send_json({"error": "value must be numeric"}, 400)
 
                 result = {"success": True, "action": action, "modified_count": count}
                 if self.on_event_callback:
@@ -248,7 +403,28 @@ class HybridRequestHandler(BaseHTTPRequestHandler):
 
         elif path == "/api/save_las":
             save_path = data.get("path")
-            if self.manager and save_path:
+            if not save_path:
+                return self._send_json({"success": False, "error": "missing path"}, 400)
+            # Path containment: writes are only allowed inside the active
+            # editing workspace or beside the open master cloud — never an
+            # arbitrary filesystem location.
+            allowed_roots = []
+            ws = getattr(self.manager, "workspace", None) if self.manager else None
+            if ws is not None:
+                allowed_roots.append(getattr(ws, "root", ""))
+            las_path = getattr(self.manager, "las_path", None) if self.manager else None
+            if las_path:
+                allowed_roots.append(os.path.dirname(os.path.abspath(las_path)))
+            real_save = os.path.realpath(save_path)
+            contained = any(
+                root and (real_save == os.path.realpath(root)
+                          or real_save.startswith(os.path.realpath(root) + os.sep))
+                for root in allowed_roots
+            )
+            if not contained:
+                return self._send_json(
+                    {"success": False, "error": "path outside the editing workspace"}, 403)
+            if self.manager:
                 try:
                     self.manager.save_las(save_path)
                     result = {"success": True, "path": save_path}
@@ -265,17 +441,20 @@ class HybridRequestHandler(BaseHTTPRequestHandler):
 
         elif path == "/api/get_tree":
             if self.manager and data.get("itc") is not None:
-                itc = int(data["itc"])
+                try:
+                    itc = int(data["itc"])
+                    x = float(data["x"]) if data.get("x") is not None else None
+                    y = float(data["y"]) if data.get("y") is not None else None
+                    radius = float(data.get("radius", 0.0))
+                    neighbor_mode = str(data.get("neighbor_mode", "trees_only"))
+                    ground_radius = float(data.get("ground_radius", 0.0))
+                    full_neighbors = bool(data.get("full_neighbors", False))
+                except (TypeError, ValueError):
+                    return self._send_json({"error": "itc/x/y/radius must be numeric"}, 400)
                 if itc == 0 or data.get("all_points"):
                     payload = self.manager.get_all_points()
                     self._send_tree_binary(payload)
                     return
-                x = float(data["x"]) if data.get("x") is not None else None
-                y = float(data["y"]) if data.get("y") is not None else None
-                radius = float(data.get("radius", 0.0))
-                neighbor_mode = str(data.get("neighbor_mode", "trees_only"))
-                ground_radius = float(data.get("ground_radius", 0.0))
-                full_neighbors = bool(data.get("full_neighbors", False))
                 payload = self.manager.get_tree_points(itc, x=x, y=y, radius=radius,
                                                        neighbor_mode=neighbor_mode,
                                                        ground_radius=ground_radius,
@@ -288,16 +467,21 @@ class HybridRequestHandler(BaseHTTPRequestHandler):
             # ForestFormer3D: tree_id column carries the FF3D instance
             # (0 = ground, 1..n = each detected tree) instead of the ITC id.
             if self.manager and data.get("itc") is not None:
-                itc = int(data["itc"])
-                x = float(data["x"]) if data.get("x") is not None else None
-                y = float(data["y"]) if data.get("y") is not None else None
-                radius = float(data.get("radius", 0.0))
+                try:
+                    itc = int(data["itc"])
+                    x = float(data["x"]) if data.get("x") is not None else None
+                    y = float(data["y"]) if data.get("y") is not None else None
+                    radius = float(data.get("radius", 0.0))
+                    ground_radius = float(data.get("ground_radius", 0.0))
+                    keep_tree_ids = data.get("keep_tree_ids")
+                    if keep_tree_ids is not None:
+                        keep_tree_ids = [int(k) for k in keep_tree_ids]
+                except (TypeError, ValueError):
+                    return self._send_json({"error": "itc/x/y/radius/keep_tree_ids must be numeric"}, 400)
                 neighbor_mode = str(data.get("neighbor_mode", "trees_only"))
-                ground_radius = float(data.get("ground_radius", 0.0))
                 full_neighbors = bool(data.get("full_neighbors", False))
-                keep_tree_ids = data.get("keep_tree_ids")
 
-                target_str = f"Tree #{itc}" if (not keep_tree_ids or itc in [int(k) for k in keep_tree_ids]) else f"stand selection near Tree #{itc}"
+                target_str = f"Tree #{itc}" if (not keep_tree_ids or itc in keep_tree_ids) else f"stand selection near Tree #{itc}"
                 self._notify_event("segmentation_step", {
                     "step": 1, "total": 5, "stage": "query", "category": "QUERY",
                     "msg": f"Extracting full-density points for {target_str} (radius={radius:.0f}m, mode={neighbor_mode})...",
@@ -431,11 +615,11 @@ class HybridRequestHandler(BaseHTTPRequestHandler):
                 self.on_event_callback(event_name, data)
             result = {"success": True}
 
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_cors_headers()
-        self.end_headers()
-        self.wfile.write(json.dumps(result).encode("utf-8"))
+        else:
+            # Unknown POST path: 404 JSON, never a silent 200 {}.
+            return self._send_json({"error": f"unknown endpoint: {path}"}, 404)
+
+        return self._send_json(result)
 
     def _send_tree_binary(self, payload):
         """
@@ -445,6 +629,10 @@ class HybridRequestHandler(BaseHTTPRequestHandler):
           [if flags & 8: u32 meta_len | utf-8 json bytes (meta_len) | padding to 4 bytes]
           xyz float32[n*3] | rgb uint8[n*3] | padding | intensity uint16[n] | classification uint8[n] | padding to 4 bytes
           [if flags & 8: for each sname in meta.scalars: float32[n]]
+
+        Wire format is unchanged (web/app.js replicates the padding rules
+        below); the addition is an exact Content-Length so HTTP/1.1
+        keep-alive works instead of tearing down the connection per tree.
         """
         import numpy as np
         import struct
@@ -475,18 +663,12 @@ class HybridRequestHandler(BaseHTTPRequestHandler):
             *payload.get("bbox_max", [0.0, 0.0, 0.0])
         )
 
-        self.send_response(200)
-        self.send_header("Content-Type", "application/octet-stream")
-        self.send_cors_headers()
-        self.end_headers()
-        self.wfile.write(header)
-        if count == 0:
-            return
-
-        if flags & 8:
-            scalar_names = list(scalars.keys()) if has_scalars else []
+        # --- size pass: computed from array nbytes, no extra copies ---
+        meta_bytes = b""
+        if count > 0 and (has_scalars or payload.get("neighbor_count", 0) > 0 or payload.get("is_all_points", False)):
+            scalar_names_meta = list(scalars.keys()) if has_scalars else []
             meta_dict = {
-                "scalars": scalar_names,
+                "scalars": scalar_names_meta,
                 "target_count": payload.get("target_count", count),
                 "neighbor_count": payload.get("neighbor_count", 0),
                 "radius": payload.get("radius", 0.0),
@@ -503,34 +685,54 @@ class HybridRequestHandler(BaseHTTPRequestHandler):
             if payload.get("ff3d_las"):
                 meta_dict["ff3d_las"] = str(payload["ff3d_las"])
             meta_json = json.dumps(meta_dict).encode("utf-8")
-            meta_len = len(meta_json)
-            self.wfile.write(struct.pack("<I", meta_len))
-            self.wfile.write(meta_json)
-            pad_meta = (4 - ((4 + meta_len) % 4)) % 4
-            if pad_meta > 0:
-                self.wfile.write(b"\x00" * pad_meta)
+            pad_meta = (4 - ((4 + len(meta_json)) % 4)) % 4
+            meta_bytes = struct.pack("<I", len(meta_json)) + meta_json + b"\x00" * pad_meta
 
-        self.wfile.write(np.asarray(payload["xyz"], dtype=np.float32).tobytes())
-        total_bytes = 0
-        if flags & 1:
-            rgb_bytes = np.asarray(payload["rgb"], dtype=np.uint8).tobytes()
-            self.wfile.write(rgb_bytes)
-            if len(rgb_bytes) % 2 != 0:
+        xyz_arr = np.asarray(payload["xyz"] if payload.get("xyz") is not None else np.zeros(0, dtype=np.float32), dtype=np.float32)
+        rgb_arr = np.asarray(payload["rgb"], dtype=np.uint8) if (count > 0 and flags & 1) else None
+        rgb_pad = 1 if (rgb_arr is not None and len(rgb_arr) % 2 != 0) else 0
+        intensity_arr = np.asarray(payload["intensity"], dtype=np.uint16) if (count > 0 and flags & 2) else None
+        cls_arr = np.asarray(payload["classification"], dtype=np.uint8) if (count > 0 and flags & 4) else None
+        # Scalar padding mirrors the historical cls-only rule replicated in
+        # web/app.js — do not change one side without the other.
+        cls_len = len(cls_arr) if cls_arr is not None else 0
+        scalar_names = list(scalars.keys()) if (count > 0 and has_scalars) else []
+        scalar_arrs = [np.asarray(scalars[s], dtype=np.float32) for s in scalar_names]
+        pad_scalars = (4 - (cls_len % 4)) % 4 if scalar_arrs else 0
+
+        total = len(header) + len(meta_bytes) + xyz_arr.nbytes
+        if rgb_arr is not None:
+            total += rgb_arr.nbytes + rgb_pad
+        if intensity_arr is not None:
+            total += intensity_arr.nbytes
+        total += cls_len + pad_scalars + sum(a.nbytes for a in scalar_arrs)
+
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(total))
+        self.end_headers()
+        self.wfile.write(header)
+        if count == 0:
+            return
+
+        if meta_bytes:
+            self.wfile.write(meta_bytes)
+
+        self.wfile.write(xyz_arr.tobytes())
+        if rgb_arr is not None:
+            self.wfile.write(rgb_arr.tobytes())
+            if rgb_pad:
                 self.wfile.write(b"\x00")  # 2-byte alignment padding for uint16 intensity
-        if flags & 2:
-            self.wfile.write(np.asarray(payload["intensity"], dtype=np.uint16).tobytes())
-        if flags & 4:
-            cls_bytes = np.asarray(payload["classification"], dtype=np.uint8).tobytes()
-            self.wfile.write(cls_bytes)
-            total_bytes += len(cls_bytes)
+        if intensity_arr is not None:
+            self.wfile.write(intensity_arr.tobytes())
+        if cls_arr is not None:
+            self.wfile.write(cls_arr.tobytes())
 
-        if has_scalars:
-            pad_scalars = (4 - (total_bytes % 4)) % 4
-            if pad_scalars > 0:
-                self.wfile.write(b"\x00" * pad_scalars)
-            for sname in scalar_names:
-                arr = np.asarray(scalars[sname], dtype=np.float32)
-                self.wfile.write(arr.tobytes())
+        if pad_scalars:
+            self.wfile.write(b"\x00" * pad_scalars)
+        for arr in scalar_arrs:
+            self.wfile.write(arr.tobytes())
+
 
     def _write_ff3d_las(self, itc, xyz, sem, inst, scores, payload):
         """Persist the segmentation result: the exact points that were shown,
@@ -569,10 +771,23 @@ class HybridRequestHandler(BaseHTTPRequestHandler):
             hdr.offsets = master_hdr.offsets
             src_vlrs = list(getattr(master_hdr, "vlrs",
                                     getattr(master_hdr, "vlr_list", [])))
-            keep = [v for v in src_vlrs
-                    if getattr(v, "srcl_id", "") in
-                    ("LASF_Projection", "OGC MR", "GeoTIFF", "WKT1.4.2-")
-                    or getattr(v, "srcl_id", "").startswith("epsg")]
+            # laspy VLR objects expose user_id / record_id / description
+            # (there is no `srcl_id` — the old filter matched nothing and
+            # silently dropped every CRS record). Record ids: 2111/2112 =
+            # OGC WKT2/WKT1, 34735-34738 = GeoTIFF geokeys / ESRI Pe; the
+            # same proven set copc_writer uses.
+            crs_records = (2111, 2112, 34735, 34736, 34737, 34738)
+
+            def _is_crs_vlr(v):
+                if getattr(v, "user_id", "") in ("LASF_Projection", "WKT", "OGC WKT",
+                                                 "GeoTIFF", "ESRI", "OGC MR Mapping"):
+                    return True
+                if getattr(v, "record_id", 0) in crs_records:
+                    return True
+                desc = (getattr(v, "description", "") or "").lower()
+                return any(k in desc for k in ("projection", "wkt", "geotiff", "crs"))
+
+            keep = [v for v in src_vlrs if _is_crs_vlr(v)]
             try:
                 hdr.vlrs = keep
             except AttributeError:
@@ -612,12 +827,17 @@ class HybridRequestHandler(BaseHTTPRequestHandler):
         out.write(out_path)
         return out_path
 
-    def _serve_file(self, file_path: str):
+    def _serve_file(self, file_path: str, no_store: bool = False):
+        """Serve a contained file with Range/206 support.
+
+        `no_store` is set for point-cloud route data (/clouds/**): after an
+        in-place octree.bin patch the viewer must refetch, never revalidate
+        from a heuristic-fresh cache (the JS reload cannot cache-bust because
+        it strips query strings — server-side no-store is the guarantee).
+        """
         if not os.path.exists(file_path) or os.path.isdir(file_path):
-            self.send_response(404)
-            self.send_cors_headers()
-            self.end_headers()
-            self.wfile.write(f"File not found: {file_path}".encode("utf-8"))
+            # Generic body: never echo the server's filesystem layout.
+            self._send_not_found()
             return
 
         file_size = os.path.getsize(file_path)
@@ -634,15 +854,17 @@ class HybridRequestHandler(BaseHTTPRequestHandler):
             else:
                 content_type = "application/octet-stream"
 
+        def _cache_headers():
+            if no_store or file_path.startswith(self.web_root) or file_path.endswith("metadata.json"):
+                self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+
         # Handle empty files safely
         if file_size == 0:
             self.send_response(200)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", "0")
             self.send_header("Accept-Ranges", "bytes")
-            if file_path.endswith("metadata.json"):
-                self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
-            self.send_cors_headers()
+            _cache_headers()
             self.end_headers()
             return
 
@@ -665,16 +887,16 @@ class HybridRequestHandler(BaseHTTPRequestHandler):
 
                 # Check for unsatisfiable or out-of-bounds byte ranges
                 if start >= file_size or (end_str and end < start):
-                    # Zero-length slice requested (e.g. byteOffset with byteSize == 0: start == end + 1)
+                    # Zero-length slice (byteOffset with byteSize == 0):
+                    # Potree issues these; answer 206 + empty body rather
+                    # than 416, which its loader treats as a hard error.
                     if end_str and int(end_str) == start - 1:
                         self.send_response(206)
                         self.send_header("Content-Type", content_type)
                         self.send_header("Content-Range", f"bytes */{file_size}")
                         self.send_header("Content-Length", "0")
                         self.send_header("Accept-Ranges", "bytes")
-                        if file_path.endswith("metadata.json"):
-                            self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
-                        self.send_cors_headers()
+                        _cache_headers()
                         self.end_headers()
                         return
 
@@ -682,7 +904,6 @@ class HybridRequestHandler(BaseHTTPRequestHandler):
                     self.send_header("Content-Range", f"bytes */{file_size}")
                     self.send_header("Content-Length", "0")
                     self.send_header("Accept-Ranges", "bytes")
-                    self.send_cors_headers()
                     self.end_headers()
                     return
 
@@ -696,9 +917,7 @@ class HybridRequestHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
                 self.send_header("Content-Length", str(length))
                 self.send_header("Accept-Ranges", "bytes")
-                if file_path.endswith("metadata.json"):
-                    self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
-                self.send_cors_headers()
+                _cache_headers()
                 self.end_headers()
 
                 if length > 0:
@@ -718,10 +937,7 @@ class HybridRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(file_size))
         self.send_header("Accept-Ranges", "bytes")
-        # App assets and metadata: never cache on localhost
-        if file_path.startswith(self.web_root) or file_path.endswith("metadata.json"):
-            self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
-        self.send_cors_headers()
+        _cache_headers()
         self.end_headers()
 
         with open(file_path, "rb") as f:
@@ -776,6 +992,16 @@ class HybridServer:
 
         if not self.httpd:
             raise RuntimeError(f"Could not bind HTTP server on ports {self.port}-{self.port + 20}")
+
+        # Per-session security material: an unguessable API token (injected
+        # into index.html for the app's own page) and the Origin allowlist
+        # matching this server's loopback origins only.
+        self.auth_token = secrets.token_urlsafe(24)
+        HybridRequestHandler.auth_token = self.auth_token
+        HybridRequestHandler.allowed_origins = {
+            f"http://127.0.0.1:{self.port}",
+            f"http://localhost:{self.port}",
+        }
 
         print(f"[HybridServer] Started server at http://127.0.0.1:{self.port}/")
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)

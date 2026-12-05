@@ -242,6 +242,8 @@ def slice_by_bands(points: np.ndarray, band=1.0, ground=0.0, grid_size=0.05,
     pts = np.asarray(points, dtype=np.float64)
     if pts.ndim != 2 or len(pts) < 3:
         return []
+    # A non-positive band would make the slab loop below never terminate.
+    band = max(0.05, float(band))
     if min_intensity and pts.shape[1] > 3:
         pts = pts[pts[:, 3] >= min_intensity]
         if len(pts) < 3:

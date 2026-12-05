@@ -778,7 +778,10 @@ class MainWindow(QMainWindow):
                 p1 = data.get("p1", {})
                 p2 = data.get("p2", {})
                 msg = f"Measured: 3D = {d3d:.3f} m | Horiz (ΔXY) = {dxy:.3f} m | Vert (ΔZ) = {dz:.3f} m | P1: ({p1.get('x', 0):.2f}, {p1.get('y', 0):.2f}, {p1.get('z', 0):.2f}) → P2: ({p2.get('x', 0):.2f}, {p2.get('y', 0):.2f}, {p2.get('z', 0):.2f})"
-            self.log_console("MEASURE", msg, level="success")
+            # This handler runs on the HTTP serve thread — never touch Qt
+            # widgets here; route the console line through the queued signal.
+            self.signaler.console_log.emit(
+                {"category": "MEASURE", "msg": msg, "level": "success"})
 
     def init_ui(self):
         self.setWindowTitle("Potree Hybrid Editor (LOD Streaming + Optimistic Visual Staging)")
@@ -3076,7 +3079,7 @@ class MainWindow(QMainWindow):
         if 0 <= row < len(staged):
             edit_id = staged[row].get("id")
             if edit_id:
-                self._run_js(f"window.zoomToStagedEdit('{edit_id}');")
+                self._run_js(f"window.zoomToStagedEdit({json.dumps(str(edit_id))});")
 
     def _on_layer_color_changed(self):
         mode = self.combo_layer_color.currentData()
@@ -3102,7 +3105,7 @@ class MainWindow(QMainWindow):
             if edit.get("id") == edit_id:
                 edit["visible"] = visible
                 break
-        self._run_js(f"window.setStagedItemVisibility('{edit_id}', {str(visible).lower()});")
+        self._run_js(f"window.setStagedItemVisibility({json.dumps(str(edit_id))}, {str(bool(visible)).lower()});")
 
     # -------------------------------------------------------------------------
     # Dataset Loading & Fast Header-Only Inspection
@@ -5085,7 +5088,7 @@ class MainWindow(QMainWindow):
                         return
 
         self.manager.remove_staged_edit(edit_id)
-        self._run_js(f"window.removeStagedVisualPolygon('{edit_id}');")
+        self._run_js(f"window.removeStagedVisualPolygon({json.dumps(str(edit_id))});")
         self.refresh_staged_edits_table()
         self.status_bar.showMessage(f"Removed staged edit: {edit_id}")
 
@@ -5507,6 +5510,19 @@ class MainWindow(QMainWindow):
         if crown_w is not None and crown_w.isRunning():
             crown_w.stop()
             crown_w.wait(3000)
+        # Commit + trunk-reconstruction workers: never destroy a running
+        # QThread ("QThread: Destroyed while thread is still running" aborts
+        # the process and can leave a half-written committed.laz behind).
+        for attr in ("commit_worker", "_trunk_fit_worker", "_circle_worker"):
+            w = getattr(self, attr, None)
+            if w is not None and w.isRunning():
+                if hasattr(w, "stop"):
+                    w.stop()
+                w.requestInterruption()
+                if not w.wait(5000):
+                    self.log_console("LIFECYCLE",
+                                     f"{attr} still running after 5 s — quitting "
+                                     "may truncate its output file", level="warning")
         self.settings_store.close()
         super().closeEvent(event)
 
