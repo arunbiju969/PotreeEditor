@@ -9,12 +9,14 @@ _Last updated: 2026-12-05, after the first extraction wave._
 | Worker classes | `workers.py` (241 L): BridgeSignaler + CommitWorker, SegmentationWorker, CrownExtractionWorker, TrunkFitWorker, CircleStackWorker |
 | Modal dialogs | `dialogs.py` (313 L): ConfirmSplitDialog, EditHistoryDialog |
 | JS execution gate | `viewer_bridge.py` (36 L): ViewerBridge owns page-ready + queue; `MainWindow._run_js` is a thin delegate (all ~90 call sites unchanged) |
+| Console drawer | `console_drawer.py`: ConsoleDrawer(win) owns the panel, toggle button, unread badge, color map; `log_console` + friends are thin delegates (all ~70 call sites and the console test unchanged) |
+| Trunk panel | `trunk_panel.py`: TrunkPanel(win) owns the Reconstruction tab widgets + five fit/circle-stack handlers; the two QThreads stay window attributes so closeEvent's shutdown loop is unchanged |
 | Trunk pipeline | single `trunk_flatten.build_circle_stack` used by worker + standalone viewer |
 | Style literals | `theme.py` — 55 duplicated setStyleSheet literals migrated |
 | Logging | `applog.py` — 53 print() calls converted (ff3d `##FF3D##` protocol prints intentionally kept) |
 | Bridge surface | `BRIDGE_CONTRACT.md` — mechanically generated inventory of endpoints, `window.*` targets, and dead JS exports |
 
-`app_window.py`: 7,870 → 7,346 L. Full suite (113 tests) green after every step.
+`app_window.py`: 7,870 → 6,982 L; all extracted classes re-exported from app_window so existing imports/tests keep working. Full suite (113 tests) green after every step.
 
 ## Remaining (ordered, each independently shippable)
 
@@ -25,13 +27,11 @@ body without running `pytest` — the suite constructs MainWindow in six test
 modules and exercises ribbon clicks, the console drawer, and the staged-edit
 table.
 
-1. **`ui/console_drawer.py` (~300 L)** — `_create_console_panel`,
-   `_set_console_open`, `log_console` + the color map. `log_console` has 69
-   call sites; keep a delegating method on MainWindow. The console-drawer
-   test (`test_console_and_pill_visibility`) is the gate.
-2. **`ui/trunk_panel.py` (~250 L)** — reconstruction tab widgets +
-   TrunkFit/CircleStack action handlers (the workers already live in
-   `workers.py`).
+1. ~~**`console_drawer.py` (~300 L)**~~ — **done** (`console_drawer.py`;
+   `log_console` + friends are thin delegates, console test unchanged).
+2. ~~**`trunk_panel.py` (~250 L)**~~ — **done** (`trunk_panel.py`; the
+   TrunkFit/CircleStack workers stay window attributes so closeEvent is
+   unchanged).
 3. **`ui/ribbon.py` (~1,450 L)** — `create_ribbon_bar` + the 8 page builders
    + ribbon handlers. Shared widget-factory closures (`_lbl/_spin/_group`)
    move with it; this also kills the duplicated factory pattern.
