@@ -1,3 +1,7 @@
+> **SUPERSEDED (2026-12-04):** this document describes an older state of the codebase.
+> The current, verified analysis and prioritized backlog is [ANALYSIS-2026-12-04.md](ANALYSIS-2026-12-04.md).
+> Kept for history only.
+
 # PotreeEditor — Project Analysis
 
 **Date:** 2026-10-30 · **HEAD:** `04bf61e` (main, tracking `origin/main`) · **Licence:** MIT © 2026 Arun Biju

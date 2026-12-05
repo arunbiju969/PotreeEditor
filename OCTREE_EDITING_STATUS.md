@@ -1,3 +1,7 @@
+> **SUPERSEDED (2026-12-04):** this document describes an older state of the codebase.
+> The current, verified analysis and prioritized backlog is [ANALYSIS-2026-12-04.md](ANALYSIS-2026-12-04.md).
+> Kept for history only.
+
 # Direct Potree 2.0 Octree Editing — Feature Status
 
 _Date: 2026-10-30 · Module: [`potree2_patch.py`](potree2_patch.py) · Status: **core tool working, not yet wired into the editor**_

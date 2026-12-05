@@ -36,7 +36,6 @@ from server import HybridServer
 from settings_store import SettingsStore
 from workspace import Workspace
 from conversion_dialog import ConversionDialog, find_potree_converter
-from reconstruction import fit_trunk_cylinder
 from viewer_bridge import ViewerBridge
 import theme
 from applog import get_logger

@@ -1,3 +1,7 @@
+> **SUPERSEDED (2026-12-04):** this document describes an older state of the codebase.
+> The current, verified analysis and prioritized backlog is [ANALYSIS-2026-12-04.md](ANALYSIS-2026-12-04.md).
+> Kept for history only.
+
 # PotreeEditor — Code Audit (dead code & improvements)
 
 Date: 2026-10-30 · Scope: all 5,926 project lines (`app_window.py`, `pointcloud_manager.py`,
