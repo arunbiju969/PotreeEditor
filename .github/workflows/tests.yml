@@ -1,0 +1,46 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install system libraries (QtWebEngine headless)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libnss3 libxss1 libasound2t64 libatk-bridge2.0-0 libgtk-3-0 \
+            libxkbcommon-x11-0 libgbm1 libdrm2 libegl1 libxcomposite1 \
+            libxdamage1 libxrandr2 libcups2 libpango-1.0-0 xvfb
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Run test suite (offscreen Qt)
+        env:
+          QT_QPA_PLATFORM: offscreen
+          QTWEBENGINE_CHROMIUM_FLAGS: --no-sandbox --disable-gpu --disable-dev-shm-usage
+        run: python -m pytest -q --tb=short
+
+      - name: Run JS context test
+        run: |
+          if command -v node >/dev/null 2>&1; then
+            node test_forestry_context.mjs
+          else
+            echo "node not available on runner; skipping mjs check"
+          fi

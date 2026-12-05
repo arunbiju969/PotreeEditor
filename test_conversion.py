@@ -16,9 +16,29 @@ from conversion_dialog import (
     ConversionDialog
 )
 
-def test_discovery():
+def _converter_or_skip():
+    """Return the converter path, or skip cleanly under BOTH runners.
+
+    Under pytest this raises a proper skip; run as a plain script (the CI
+    mode, where the gitignored tools/ may be absent) it prints [SKIP] and
+    returns None so the caller can exit 0.
+    """
     bin_path = find_potree_converter()
-    assert bin_path is not None, "PotreeConverter should be found"
+    if bin_path is not None:
+        return bin_path
+    msg = ("PotreeConverter not available (tools/ is gitignored; run "
+           "setup_potree_converter.sh or set POTREE_CONVERTER)")
+    if os.environ.get("POTREEEDITOR_PYTEST"):
+        import pytest
+        pytest.skip(msg)
+    print(f"[SKIP] {msg}")
+    return None
+
+
+def test_discovery():
+    bin_path = _converter_or_skip()
+    if bin_path is None:
+        return
     assert os.path.isfile(bin_path), f"File should exist: {bin_path}"
     assert os.access(bin_path, os.X_OK), f"Should be executable: {bin_path}"
     print(f"[PASS] find_potree_converter found: {bin_path}")
@@ -31,12 +51,32 @@ def test_helpers():
     assert "Kpts/s" in format_points_rate(35_000, 1.0)
     print("[PASS] Helper formatting tests passed")
 
+def _make_fixture_laz(tmp_dir):
+    """Generate a small synthetic LAS (replaces the old machine-specific
+    /home/neo/Projects/TreeAIBox/.../bunny.laz hardcode)."""
+    import laspy
+    import numpy as np
+    path = os.path.join(tmp_dir, "fixture.las")
+    rng = np.random.default_rng(7)
+    n = 5_000
+    las = laspy.create(point_format=6, file_version="1.4")
+    las.x = rng.uniform(0, 30, n)
+    las.y = rng.uniform(0, 30, n)
+    las.z = rng.uniform(0, 15, n)
+    las.intensity = rng.integers(0, 65535, n, dtype=np.uint16)
+    las.classification = np.full(n, 5, dtype=np.uint8)
+    las.write(path)
+    return path
+
+
 def test_worker_execution():
     app = QApplication.instance() or QApplication(sys.argv)
 
-    bin_path = find_potree_converter()
-    test_laz = "/home/neo/Projects/TreeAIBox/LAStools/data/bunny.laz"
-    assert os.path.exists(test_laz), f"Missing test LAZ: {test_laz}"
+    bin_path = _converter_or_skip()
+    if bin_path is None:
+        return
+    _tmp_in = tempfile.mkdtemp(prefix="potree_conv_in_")
+    test_laz = _make_fixture_laz(_tmp_in)
 
     tmp_out = tempfile.mkdtemp(prefix="potree_conv_test_")
     try:
@@ -75,6 +115,7 @@ def test_worker_execution():
         print(f"[PASS] Converted successfully ({len(logs)} log lines recorded)")
     finally:
         shutil.rmtree(tmp_out, ignore_errors=True)
+        shutil.rmtree(_tmp_in, ignore_errors=True)
 
 if __name__ == "__main__":
     test_discovery()

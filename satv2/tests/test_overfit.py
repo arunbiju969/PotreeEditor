@@ -5,8 +5,9 @@ with a known instance ID. We train the small-config model and check that
 (1) the loss falls and (2) the predicted instances recover the 5 GT trees.
 This validates the implementation, NOT paper-level accuracy (no real data).
 """
+import os
 import sys, torch, numpy as np
-sys.path.insert(0, "/home/neo/Projects/PotreeEditor")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from satv2 import Satv2Config, SegmentAnyTreeV2
 from satv2.losses import total_loss
 

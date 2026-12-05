@@ -1,5 +1,6 @@
+import os
 import sys, torch
-sys.path.insert(0, "/home/neo/Projects/PotreeEditor")
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 from satv2 import Satv2Config, SegmentAnyTreeV2
 from satv2.losses import total_loss
 

@@ -1,0 +1,18 @@
+[tool.pytest.ini_options]
+testpaths = ["."]
+python_files = ["test_*.py"]
+addopts = ""
+# Keep collection out of vendored/venv trees; several of them contain
+# unrelated test_*.py files that are not part of this project's suite.
+norecursedirs = [".venv*", "venv", "node_modules", "vendor", "potree", "tools", "build", "dist", "*.egg-info"]
+filterwarnings = [
+    "ignore::DeprecationWarning",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501", "E741"]

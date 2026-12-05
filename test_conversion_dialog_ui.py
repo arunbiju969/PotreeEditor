@@ -10,13 +10,41 @@ from PyQt6.QtCore import QEventLoop
 
 from conversion_dialog import ConversionDialog, find_potree_converter
 
+def _converter_or_skip():
+    """Converter path or clean skip under both pytest and plain-script runs."""
+    bin_path = find_potree_converter()
+    if bin_path is not None:
+        return bin_path
+    msg = ("PotreeConverter not available (tools/ is gitignored; run "
+           "setup_potree_converter.sh or set POTREE_CONVERTER)")
+    if os.environ.get("POTREEEDITOR_PYTEST"):
+        import pytest
+        pytest.skip(msg)
+    print(f"[SKIP] {msg}")
+    return None
+
+
 def test_conversion_dialog_lifecycle():
     app = QApplication.instance() or QApplication(sys.argv)
 
-    converter_bin = find_potree_converter()
-    assert converter_bin is not None
+    converter_bin = _converter_or_skip()
+    if converter_bin is None:
+        return
 
-    test_laz = "/home/neo/Projects/TreeAIBox/LAStools/data/bunny.laz"
+    # Synthetic fixture LAS (replaces the old machine-specific hardcode)
+    import laspy
+    import numpy as np
+    tmp_in = tempfile.mkdtemp(prefix="dialog_in_")
+    test_laz = os.path.join(tmp_in, "fixture.las")
+    rng = np.random.default_rng(7)
+    n = 5_000
+    las = laspy.create(point_format=6, file_version="1.4")
+    las.x = rng.uniform(0, 30, n)
+    las.y = rng.uniform(0, 30, n)
+    las.z = rng.uniform(0, 15, n)
+    las.intensity = rng.integers(0, 65535, n, dtype=np.uint16)
+    las.classification = np.full(n, 5, dtype=np.uint8)
+    las.write(test_laz)
     tmp_out = tempfile.mkdtemp(prefix="dialog_test_")
 
     try:
@@ -73,6 +101,7 @@ def test_conversion_dialog_lifecycle():
         print("[PASS] ConversionDialog UI lifecycle and stats verification successful!")
     finally:
         shutil.rmtree(tmp_out, ignore_errors=True)
+        shutil.rmtree(tmp_in, ignore_errors=True)
 
 if __name__ == "__main__":
     test_conversion_dialog_lifecycle()
