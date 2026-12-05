@@ -2,9 +2,10 @@
 // Extracts the real showTreeOverlayContext / showMainCloudContext /
 // hideTreeContext / showTreeContext + the treeContextHidden state they share,
 // runs them against stubbed Potree objects, and asserts:
-//   1. switching to Forestry with NO tree overlay hides the main cloud (empty viewport)
-//   2. switching back to Layers restores it
-//   3. Forestry with a tree overlay keeps the overlay visible
+//   1. switching to Forestry with NO tree overlay keeps the main cloud visible
+//      (intentional: a blank black screen is worse than a dimmable context)
+//   2. switching back to Layers restores the full context
+//   3. Forestry with a tree overlay isolates the overlay (main cloud hidden)
 import fs from "node:fs";
 import vm from "node:vm";
 
@@ -49,8 +50,8 @@ const visibleCount = () =>
 
 seed();
 ctx.__api.showTreeOverlayContext();                       // Forestry, no tree loaded
-const empty = visibleCount() === 0;
-console.log(`${empty ? "PASS" : "FAIL"}  Forestry tab with no tree overlay -> empty viewport ` +
+const kept = visibleCount() === 3 && ctx.treeContextHidden.length === 0;
+console.log(`${kept ? "PASS" : "FAIL"}  Forestry tab with no tree overlay -> main cloud kept visible ` +
             `(${visibleCount()} visible, treeContextHidden=${ctx.treeContextHidden.length})`);
 
 ctx.__api.showMainCloudContext();                         // back to Layers
@@ -63,4 +64,4 @@ const overlayOnly = ctx.treeOverlayPoints.visible === true && visibleCount() ===
 console.log(`${overlayOnly ? "PASS" : "FAIL"}  Forestry tab with a tree overlay -> overlay only ` +
             `(${visibleCount()} visible)`);
 
-process.exit(empty && restored && overlayOnly ? 0 : 1);
+process.exit(kept && restored && overlayOnly ? 0 : 1);

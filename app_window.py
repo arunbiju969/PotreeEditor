@@ -6856,6 +6856,7 @@ class MainWindow(QMainWindow):
         self._seg_tiles_total = 0
         self._seg_tile_index = 0
         self._seg_region_frac = 0.0
+        self._seg_region_reported = False  # no real progress yet: pre-tiling display may show
         self._seg_pct_logged = 0
         self._seg_diag_n = 0
         # Progress state for _seg_region_progress: cylinders per queued tile in
@@ -7060,6 +7061,7 @@ class MainWindow(QMainWindow):
         """
         frac = max(0.0, min(1.0, done / total)) if total else 0.0
         self._seg_region_frac = frac
+        self._seg_region_reported = True   # real progress exists: stop the pre-tiling display
         tiles = getattr(self, "_seg_tiles_total", 0) or len(getattr(self, "_seg_tile_weights", []))
         tract = getattr(self, "_seg_mode_running", "tract") == "tract"
         weights = [w for w in getattr(self, "_seg_tile_weights", []) if w > 0]
@@ -7085,7 +7087,15 @@ class MainWindow(QMainWindow):
             # are assumed like the mean queued one; the queue runs in grid
             # order and later tiles are heavier, so this stays a bound.
             est_total = done_cyl + cur * (1.0 - frac) + unseen * mean_cyl
-            overall = min(0.999, done_cyl / est_total) if est_total > 0 else 0.0
+            if est_total > 0:
+                overall = min(0.999, done_cyl / est_total)
+            elif tiles:
+                # No cylinder counts announced yet (early in a tract run):
+                # fall back to tile-count progress instead of pinning the
+                # bar at 0 % while regions are already being processed.
+                overall = min(0.999, (max(1, self._seg_tile_index) - 1 + frac) / tiles)
+            else:
+                overall = 0.0
             eta = max(0.0, est_total - done_cyl) * pace if pace else 0.0
             # A bound is only honest when the unseen tail is an assumption; once
             # the pre-tiler has queued everything and a pace is known, it is not.
@@ -7133,6 +7143,7 @@ class MainWindow(QMainWindow):
         if getattr(self, "seg_worker", None) is None:
             return
         pf = os.path.join(getattr(self, "_seg_run_dir", "") or "", "tract_tiling_progress.json")
+        done = 0
         try:
             with open(pf, "r", encoding="utf-8") as f:
                 prog = json.load(f)
@@ -7150,10 +7161,14 @@ class MainWindow(QMainWindow):
             pass
 
         # Pre-tiling has no region counter, so drive the bar from the master's
-        # streamed point count — but only while the bar is still indeterminate
-        # (it is exactly then that no region progress has been reported yet).
-        if getattr(self, "_seg_mode_running", "single") == "tract" \
-                and self.bar_seg_progress.minimum() != self.bar_seg_progress.maximum():
+        # streamed point count — but only until real progress exists. The old
+        # guard (`bar indeterminate`) was inverted: after _on_seg_finished the
+        # 0..100 range *is* determinate, so the branch clobbered the final
+        # "Tiles done" status with "Pre-tiling 0 %". Gate on what the run has
+        # actually reported instead: no completed tiles and no region progress.
+        if (getattr(self, "_seg_mode_running", "single") == "tract"
+                and not done
+                and not getattr(self, "_seg_region_reported", False)):
             frac = max(0.0, min(1.0, getattr(self, "_seg_pre_tile", 0.0)))
             self.bar_seg_progress.setRange(0, 20)
             self.bar_seg_progress.setValue(int(frac * 20))
