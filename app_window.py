@@ -37,6 +37,7 @@ from settings_store import SettingsStore
 from workspace import Workspace
 from conversion_dialog import ConversionDialog, find_potree_converter
 from viewer_bridge import ViewerBridge
+from console_drawer import ConsoleDrawer
 import theme
 from applog import get_logger
 
@@ -670,8 +671,14 @@ class MainWindow(QMainWindow):
         self.main_vsplitter.setObjectName("mainVSplitter")
         self.main_vsplitter.addWidget(splitter)
 
-        # Activity & Console Log Panel
-        self.console_panel = self._create_console_panel()
+        # Activity & Console Log Panel (ConsoleDrawer controller, P2#14 step 2).
+        # The widget attributes stay on the window for existing call sites and
+        # tests; the drawer owns construction and behavior.
+        self._console = ConsoleDrawer(self)
+        self.console_panel = self._console.create_panel()
+        self.txt_console = self._console.txt_console
+        self.chk_autoscroll = self._console.chk_autoscroll
+        self.lbl_console_status = self._console.lbl_console_status
         self.main_vsplitter.addWidget(self.console_panel)
 
         self.main_vsplitter.setStretchFactor(0, 1)
@@ -692,29 +699,9 @@ class MainWindow(QMainWindow):
         self.status_bar = QStatusBar()
         self.setStatusBar(self.status_bar)
 
-        self.btn_toggle_console = QPushButton("▲ Console")
-        self.btn_toggle_console.setObjectName("btnToggleConsole")
-        self.btn_toggle_console.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_toggle_console.setToolTip("Show activity & AI segmentation console logs (resizable)")
-        self.btn_toggle_console.setStyleSheet("""
-            QPushButton#btnToggleConsole {
-                background-color: #1e293b;
-                color: #38bdf8;
-                border: 1px solid #334155;
-                border-radius: 4px;
-                padding: 2px 10px;
-                font-size: 11px;
-                font-weight: 700;
-            }
-            QPushButton#btnToggleConsole:hover {
-                background-color: #334155;
-                color: #f8fafc;
-                border-color: #0284c7;
-            }
-        """)
-        self.btn_toggle_console.clicked.connect(self.toggle_console_panel)
-        self.status_bar.addWidget(self.btn_toggle_console)
-        self._set_console_open(True)     # starts open; the saved choice wins later
+        self._console.attach_status_button(self.status_bar)
+        self.btn_toggle_console = self._console.btn_toggle_console
+        self._console.set_open(True)     # starts open; the saved choice wins later
 
         self.lbl_status_live_msg = QLabel("Ready. Open a point cloud or Potree dataset to begin.")
         self.lbl_status_live_msg.setStyleSheet("color: #94a3b8; font-size: 11px; padding-left: 8px;")
@@ -726,292 +713,43 @@ class MainWindow(QMainWindow):
     # -------------------------------------------------------------------------
     # Activity & AI Segmentation Console
     # -------------------------------------------------------------------------
-    def _create_console_panel(self) -> QWidget:
-        panel = QFrame()
-        panel.setObjectName("consolePanel")
-        panel.setStyleSheet("""
-            QFrame#consolePanel {
-                background-color: #0b0f19;
-                border-top: 2px solid #1e293b;
-            }
-        """)
-        v = QVBoxLayout(panel)
-        v.setContentsMargins(8, 4, 8, 4)
-        v.setSpacing(4)
-
-        # Header toolbar
-        h_head = QHBoxLayout()
-        h_head.setContentsMargins(4, 2, 4, 2)
-        h_head.setSpacing(8)
-
-        lbl_icon = QLabel("📟")
-        lbl_icon.setStyleSheet("font-size: 13px; background: transparent;")
-
-        lbl_title = QLabel("Activity & AI Segmentation Console")
-        lbl_title.setStyleSheet("font-size: 12px; font-weight: 700; color: #f8fafc; background: transparent;")
-
-        self.lbl_console_status = QLabel("Ready")
-        self.lbl_console_status.setStyleSheet("""
-            background-color: #1e293b;
-            color: #38bdf8;
-            border-radius: 3px;
-            padding: 2px 6px;
-            font-size: 10px;
-            font-weight: 600;
-        """)
-
-        h_head.addWidget(lbl_icon)
-        h_head.addWidget(lbl_title)
-        h_head.addWidget(self.lbl_console_status)
-        h_head.addStretch()
-
-        btn_copy = QPushButton("Copy")
-        btn_copy.setToolTip("Copy entire console log to clipboard")
-        btn_copy.setStyleSheet("""
-            QPushButton {
-                background-color: #1e293b;
-                color: #94a3b8;
-                border: 1px solid #334155;
-                border-radius: 3px;
-                padding: 2px 8px;
-                font-size: 11px;
-            }
-            QPushButton:hover {
-                background-color: #334155;
-                color: #f8fafc;
-            }
-        """)
-        btn_copy.clicked.connect(self._copy_console_logs)
-
-        btn_clear = QPushButton("Clear")
-        btn_clear.setToolTip("Clear console history")
-        btn_clear.setStyleSheet("""
-            QPushButton {
-                background-color: #1e293b;
-                color: #94a3b8;
-                border: 1px solid #334155;
-                border-radius: 3px;
-                padding: 2px 8px;
-                font-size: 11px;
-            }
-            QPushButton:hover {
-                background-color: #334155;
-                color: #f8fafc;
-            }
-        """)
-        btn_clear.clicked.connect(self._clear_console_logs)
-
-        self.chk_autoscroll = QCheckBox("Auto-scroll")
-        self.chk_autoscroll.setChecked(True)
-        self.chk_autoscroll.setStyleSheet(theme.HINT)
-
-        btn_expand = QPushButton("⤢")
-        btn_expand.setToolTip("Expand console height")
-        btn_expand.setStyleSheet("""
-            QPushButton {
-                background: transparent;
-                color: #94a3b8;
-                font-size: 13px;
-                font-weight: bold;
-                border: none;
-                padding: 0 4px;
-            }
-            QPushButton:hover {
-                color: #38bdf8;
-            }
-        """)
-        btn_expand.clicked.connect(self._toggle_console_expand)
-
-        btn_close = QPushButton("✕")
-        btn_close.setToolTip("Collapse console panel (drag splitter or click ▲ Console to restore)")
-        btn_close.setStyleSheet("""
-            QPushButton {
-                background: transparent;
-                color: #94a3b8;
-                font-size: 13px;
-                font-weight: bold;
-                border: none;
-                padding: 0 4px;
-            }
-            QPushButton:hover {
-                color: #ef4444;
-            }
-        """)
-        btn_close.clicked.connect(self.toggle_console_panel)
-
-        h_head.addWidget(self.chk_autoscroll)
-        h_head.addWidget(btn_copy)
-        h_head.addWidget(btn_clear)
-        h_head.addWidget(btn_expand)
-        h_head.addWidget(btn_close)
-        v.addLayout(h_head)
-
-        # Log Text Area
-        self.txt_console = QPlainTextEdit()
-        self.txt_console.setReadOnly(True)
-        self.txt_console.setMaximumBlockCount(2000)
-        self.txt_console.setStyleSheet("""
-            QPlainTextEdit {
-                background-color: #060911;
-                color: #e2e8f0;
-                border: 1px solid #1e293b;
-                border-radius: 4px;
-                font-family: 'JetBrains Mono', 'Fira Code', 'Consolas', 'Courier New', monospace;
-                font-size: 11px;
-                padding: 4px 6px;
-            }
-        """)
-        v.addWidget(self.txt_console)
-
-        return panel
+    # --- Console drawer delegates (ConsoleDrawer owns the behavior) --------
+    def log_console(self, category: str, message: str, level: str = "info",
+                    step: Optional[int] = None, total: Optional[int] = None):
+        console = getattr(self, "_console", None)
+        if console is not None:
+            console.log_console(category, message, level=level, step=step, total=total)
 
     def _set_console_open(self, is_open: bool):
-        """Show/hide the console drawer and keep the status-bar button in sync."""
-        if not hasattr(self, "console_panel"):
-            return
-        self.console_panel.setVisible(bool(is_open))
-        self._unread_logs = 0
-        if is_open:
-            self.btn_toggle_console.setText("▼ Hide Console")
-            self.btn_toggle_console.setStyleSheet("""
-                QPushButton#btnToggleConsole {
-                    background-color: #334155;
-                    color: #f8fafc;
-                    border: 1px solid #64748b;
-                    border-radius: 4px;
-                    padding: 2px 10px;
-                    font-size: 11px;
-                    font-weight: 700;
-                }
-            """)
-            sizes = self.main_vsplitter.sizes()
-            if len(sizes) >= 2 and sizes[1] < 140:
-                total = sum(sizes) or 900
-                self.main_vsplitter.setSizes([max(total - 200, 200), 200])
-        else:
-            self.btn_toggle_console.setText("▲ Console")
-            self.btn_toggle_console.setStyleSheet("""
-                QPushButton#btnToggleConsole {
-                    background-color: #1e293b;
-                    color: #38bdf8;
-                    border: 1px solid #334155;
-                    border-radius: 4px;
-                    padding: 2px 10px;
-                    font-size: 11px;
-                    font-weight: 700;
-                }
-                QPushButton#btnToggleConsole:hover {
-                    background-color: #334155;
-                    color: #f8fafc;
-                    border-color: #0284c7;
-                }
-            """)
+        console = getattr(self, "_console", None)
+        if console is not None:
+            console.set_open(is_open)
 
     def toggle_console_panel(self):
-        """Toggle the console drawer; the choice is remembered with the settings."""
-        if not hasattr(self, "console_panel"):
-            return
-        self._set_console_open(not self.console_panel.isVisible())
-        self._schedule_save_settings()
+        console = getattr(self, "_console", None)
+        if console is not None:
+            console.toggle()
 
     def _toggle_console_expand(self):
-        if not hasattr(self, "main_vsplitter"):
-            return
-        sizes = self.main_vsplitter.sizes()
-        if len(sizes) >= 2:
-            total_h = sum(sizes) or 800
-            current_h = sizes[1]
-            new_h = 320 if current_h < 220 else 140
-            self.main_vsplitter.setSizes([total_h - new_h, new_h])
+        console = getattr(self, "_console", None)
+        if console is not None:
+            console.expand()
 
     def _copy_console_logs(self):
-        if hasattr(self, "txt_console"):
-            text = self.txt_console.toPlainText()
-            QApplication.clipboard().setText(text)
-            self.status_bar.showMessage("Copied console logs to clipboard.", 3000)
+        console = getattr(self, "_console", None)
+        if console is not None:
+            console.copy_logs()
 
     def _clear_console_logs(self):
-        if hasattr(self, "txt_console"):
-            self.txt_console.clear()
-            self.lbl_console_status.setText("Ready")
-            self.lbl_console_status.setStyleSheet("background-color: #1e293b; color: #94a3b8; border-radius: 3px; padding: 2px 6px; font-size: 10px; font-weight: 600;")
+        console = getattr(self, "_console", None)
+        if console is not None:
+            console.clear_logs()
 
-    def log_console(self, category: str, message: str, level: str = "info", step: Optional[int] = None, total: Optional[int] = None):
-        """Append a formatted entry to the Activity & Segmentation Console and update the bottom bar."""
-        from datetime import datetime
-        now_str = datetime.now().strftime("%H:%M:%S")
-
-        color_map = {
-            "FF3D": "#10b981",      # emerald
-            "STITCH": "#a855f7",    # purple
-            "TILE": "#06b6d4",      # cyan
-            "MEM": "#64748b",       # slate blue
-            "MEASURE": "#facc15",   # yellow
-            "QUERY": "#38bdf8",     # sky blue
-            "STAND": "#06b6d4",     # cyan
-            "AI": "#a855f7",        # purple
-            "GPU": "#f59e0b",       # amber
-            "EXPORT": "#10b981",    # emerald
-            "OCTREE": "#0284c7",    # blue
-            "RECON": "#f97316",     # orange (reconstruction)
-            "DB": "#6366f1",        # indigo
-            "INDEX": "#3b82f6",     # royal blue
-            "COMPLETE": "#10b981",  # emerald
-            "WARN": "#fbbf24",      # amber
-            "ERROR": "#ef4444",     # red
-            "SUCCESS": "#10b981",   # emerald
-            "SYSTEM": "#94a3b8",    # slate
-            "INFO": "#94a3b8"       # slate
-        }
-        badge_color = color_map.get(category.upper(), "#94a3b8")
-        step_str = f"[{step}/{total}] " if (step and total) else ""
-        line = f"[{now_str}] [{category.upper()}] {step_str}{message}"
-
-        if hasattr(self, "txt_console"):
-            self.txt_console.appendPlainText(line)
-            if hasattr(self, "chk_autoscroll") and self.chk_autoscroll.isChecked():
-                self.txt_console.verticalScrollBar().setValue(
-                    self.txt_console.verticalScrollBar().maximum()
-                )
-
-        if hasattr(self, "lbl_console_status"):
-            short_msg = message if len(message) <= 60 else f"{message[:57]}..."
-            self.lbl_console_status.setText(f"{category.upper()}: {step_str}{short_msg}")
-            self.lbl_console_status.setStyleSheet(f"""
-                background-color: rgba(30, 41, 59, 0.9);
-                color: {badge_color};
-                border: 1px solid {badge_color};
-                border-radius: 3px;
-                padding: 2px 6px;
-                font-size: 10px;
-                font-weight: 600;
-            """)
-
-        # Update bottom status bar live step message
-        if hasattr(self, "lbl_status_live_msg"):
-            self.lbl_status_live_msg.setText(f"<b><span style='color:{badge_color}'>[{category.upper()}]</span></b> {step_str}{message}")
-        elif hasattr(self, "status_bar"):
-            self.status_bar.showMessage(f"[{category.upper()}] {step_str}{message}", 8000)
-
-        # Notify unread count on toggle button if console panel is closed
-        if hasattr(self, "console_panel") and not self.console_panel.isVisible():
-            if hasattr(self, "btn_toggle_console"):
-                self._unread_logs = getattr(self, "_unread_logs", 0) + 1
-                self.btn_toggle_console.setText(f"▲ Console ({self._unread_logs})")
-                self.btn_toggle_console.setStyleSheet("""
-                    QPushButton#btnToggleConsole {
-                        background-color: #0284c7;
-                        color: white;
-                        border: 1px solid #38bdf8;
-                        border-radius: 4px;
-                        padding: 2px 10px;
-                        font-size: 11px;
-                        font-weight: 700;
-                    }
-                    QPushButton#btnToggleConsole:hover {
-                        background-color: #0369a1;
-                    }
-                """)
+    @property
+    def _unread_logs(self) -> int:
+        """Proxy: the unread-console badge counter lives on the drawer."""
+        console = getattr(self, "_console", None)
+        return console._unread_logs if console is not None else 0
 
     def _on_segmentation_step(self, data: dict):
         step = data.get("step")
@@ -1023,10 +761,9 @@ class MainWindow(QMainWindow):
         self.log_console(cat, msg, level=level, step=step, total=total)
 
     def _on_console_log_event(self, data: dict):
-        cat = data.get("category", "INFO")
-        msg = data.get("msg", "")
-        level = data.get("level", "info")
-        self.log_console(cat, msg, level=level)
+        console = getattr(self, "_console", None)
+        if console is not None:
+            console.on_log_event(data)
 
     # -------------------------------------------------------------------------
     # Background Indexing UI Notification & Status Indicator
