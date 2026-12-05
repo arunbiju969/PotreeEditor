@@ -299,6 +299,15 @@ def main():
     return 1 if FAIL else 0
 
 
+def test_bridge_lockdown():
+    """pytest entry point: run the full 41-check probe suite against a live
+    HybridServer. Without this wrapper pytest collected zero tests from the
+    file (script-style), leaving the security probes invisible to CI."""
+    global PORT
+    rc = main()
+    assert rc == 0, f"{FAIL} bridge security check(s) failed"
+
+
 if __name__ == "__main__":
     PORT = 0
     sys.exit(main())

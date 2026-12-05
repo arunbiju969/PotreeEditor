@@ -97,13 +97,51 @@ const FORESTRY_VIRIDIS_GRADIENT = VIRIDIS16.map((rgb, idx) => [
 // Stop 0 is rich earthy brown reserved for ground.
 const FORESTRY_TREE_STOPS = 64;
 const FORESTRY_GROUND_COLOR = new THREE.Color(0.48, 0.27, 0.14);
+// --- Tree-ID palette: single source of truth (B11) -------------------------
+// The vendored fork shader (potree/src/materials/shaders/pointcloud.vs,
+// getStemcls/hsv2rgb_tree) colours the octree with HSV(hue, 0.88, 0.96); the
+// overlays used to colour with HSL(hue, 0.88, 0.54) — a DIFFERENT colour
+// model, so the same tree rendered two visibly different colours in the two
+// views. The JS side now mirrors the shader's hsv2rgb_tree exactly and both
+// paths share these constants. test_tree_palette.mjs asserts the equality.
+const TREE_GOLDEN = 0.61803398875;
+const TREE_HUE_BASE = 45.0;      // degrees; skips the brown band [15,45]
+const TREE_HUE_RANGE = 330.0;    // degrees
+const TREE_SAT = 0.88;           // HSV saturation (matches pointcloud.vs)
+const TREE_VAL = 0.96;           // HSV value     (matches pointcloud.vs)
+const TREE_GROUND_RGB = [0.48, 0.27, 0.14];  // rich earthy brown (both sides)
+
+function treeHue(tid) {
+    const t = ((tid * TREE_GOLDEN) % 1.0 + 1.0) % 1.0;
+    return ((TREE_HUE_BASE + t * TREE_HUE_RANGE) % 360.0) / 360.0;
+}
+
+// Exact port of the fork shader's hsv2rgb_tree:
+//   vec4 K = vec4(1.0, 2/3, 1/3, 3.0);
+//   vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+//   return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+function hsv2rgbTree(h, s, v) {
+    const K = [1.0, 2.0 / 3.0, 1.0 / 3.0];
+    const out = [];
+    for (let i = 0; i < 3; i++) {
+        const p = Math.abs((((h + K[i]) % 1.0 + 1.0) % 1.0) * 6.0 - 3.0);
+        const clamped = Math.min(1.0, Math.max(0.0, p - 1.0));
+        out.push(v * (1.0 + (clamped - 1.0) * s));   // mix(1, clamped, s) * v
+    }
+    return out;
+}
+
+function treeColorRGB(tid) {
+    if (tid <= 0) return TREE_GROUND_RGB.slice();
+    return hsv2rgbTree(treeHue(tid), TREE_SAT, TREE_VAL);
+}
+
 const FORESTRY_TREE_GRADIENT = (() => {
     const stops = [];
     stops.push([0.0, FORESTRY_GROUND_COLOR]);
     for (let i = 1; i < FORESTRY_TREE_STOPS; i++) {
-        const t = ((i * 0.61803398875) % 1.0 + 1.0) % 1.0;
-        const hue = ((45.0 + t * 330.0) % 360.0) / 360.0;
-        stops.push([i / FORESTRY_TREE_STOPS, new THREE.Color().setHSL(hue, 0.88, 0.54)]);
+        const rgb = treeColorRGB(i);
+        stops.push([i / FORESTRY_TREE_STOPS, new THREE.Color().setRGB(rgb[0], rgb[1], rgb[2])]);
     }
     // Wrap the last band back to the first tree hue, closing the cycle
     stops.push([1.0, stops[1][1].clone()]);
@@ -3570,11 +3608,10 @@ function hslToRgb(h, s, l) {
 }
 
 function getNeighborTreeColor(tid, isGround) {
-    if (isGround || tid <= 0) return [0.48, 0.27, 0.14]; // Rich earthy soil brown
-    // Golden ratio hue stepping over [45°, 375°] mod 360°, bypassing the brown band [15°-45°]
-    const t = ((tid * 0.61803398875) % 1.0 + 1.0) % 1.0;
-    const hue = ((45.0 + t * 330.0) % 360.0) / 360.0;
-    return hslToRgb(hue, 0.88, 0.54);
+    if (isGround || tid <= 0) return TREE_GROUND_RGB.slice();
+    // Shared single-source palette (B11): identical maths to the fork shader's
+    // getStemcls — HSV(hue, 0.88, 0.96), golden-ratio hue over [45°, 375°].
+    return treeColorRGB(tid);
 }
 
 function updateTreeColors() {
