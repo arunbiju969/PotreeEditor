@@ -371,7 +371,13 @@ def _accumulate_chunk(
     tree_cells: Dict[int, List[Tuple[np.ndarray, np.ndarray]]],
 ):
     """Filter chunk points, accumulate exact Z statistics, and store quantized XY cells."""
-    mask = tree_ids > 0
+    # B5: instance IDs are 0-based and "assigned" means >= 0, not > 0.
+    # ForestFormer3D counts trees as ``len(np.unique(inst[inst >= 0]))``
+    # (ff3d_module.py), and potree2_patch.revert_edit treats ``seg_tree_ids
+    # >= 0`` as "the individual trees" while negative ids (-1) mark
+    # unassigned/ground points. Tree ID 0 is a real tree and must not be
+    # dropped; unassigned (-1) points still are, by the >= 0 test.
+    mask = tree_ids >= 0
     if semantic_mode == "leaf":
         if semantic is None:
             raise ValueError("Semantic prediction field not found for Leaf/Crown filtering.")

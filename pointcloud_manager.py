@@ -11,6 +11,7 @@ import math
 import os
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import List, Tuple, Dict, Any, Optional, Callable
 import numpy as np
@@ -50,7 +51,28 @@ class PointCloudManager:
         self.has_unsaved_changes: bool = False
         self.staged_edits: List[Dict[str, Any]] = []
         self.current_selection: Optional[Dict[str, Any]] = None
-        self._tree_cache: Dict[int, Dict[str, Any]] = {}
+        # D1: bounded LRU cache for tree/all-points query payloads. Keys are
+        # tree cache keys (int/tuple) or "all_points_<n>" strings; oldest
+        # entries are evicted once maxsize is exceeded so repeated queries on
+        # different trees cannot grow RAM without bound.
+        self._tree_cache: "OrderedDict[Any, Dict[str, Any]]" = OrderedDict()
+        self._tree_cache_maxsize: int = 32
+        # D1: refuse to escalate to a full in-RAM read (load_las) for clouds
+        # larger than this many points; use streaming queries instead.
+        self.max_full_read_points: int = 60_000_000
+        # C1: single-commit guard. commit_staged_edits holds the global lock
+        # only to snapshot the registry and claim this flag; the streaming pass
+        # runs outside the lock, so other synchronized calls stay responsive.
+        self._commit_in_progress: bool = False
+        # C9: cap on concurrently running prefetch_tree workers.
+        self._prefetch_lock = threading.Lock()
+        self._prefetch_inflight: set = set()
+        self._prefetch_max_inflight: int = 4
+        # B4: streaming fallback chunk size for index-less tree queries. The
+        # 2-empty-chunk early exit is only sound for ITC-sorted files, so an
+        # early exit is reported to callers as "truncated" (kept injectable
+        # for tests).
+        self._fallback_chunk_size: int = 5_000_000
         self._tree_edits_index: Dict[int, Dict[str, Any]] = {}
         self.settings_store = None
         self.potree_dir: Optional[str] = None
@@ -422,6 +444,10 @@ class PointCloudManager:
                 json.dump(tree_to_chunks, f)
             with self._lock:
                 self._tree_index = tree_to_chunks
+                # B4: queries answered before the index existed (streaming
+                # fallback heuristics, possible early-exit truncation) must not
+                # survive the arrival of the exact index — drop cached answers.
+                self._tree_cache.clear()
             self._is_indexing = False
             self._indexing_stage = "ready"
             print(f"[PointCloudManager] Finished background tree index build: {len(tree_to_chunks):,} trees saved to {out_file}")
@@ -439,16 +465,36 @@ class PointCloudManager:
             print(f"[PointCloudManager] Background tree index build failed: {e}")
 
     def prefetch_tree(self, itc_value: int, x: Optional[float] = None, y: Optional[float] = None):
-        """Pre-warm tree cache in a background thread so queries return instantaneously."""
+        """Pre-warm tree cache in a background thread so queries return instantaneously.
+
+        C9: at most ``_prefetch_max_inflight`` prefetch workers run concurrently;
+        picks beyond the cap (or duplicates of an already in-flight tree) are
+        dropped — the on-demand query still fetches the tree when the user
+        actually asks for it. The cache-membership check runs under the manager
+        lock so it cannot race with cache invalidation/commits.
+        """
         itc_val = int(itc_value)
-        if itc_val <= 0 or itc_val in self._tree_cache:
+        if itc_val <= 0:
             return
+        with self._lock:
+            if itc_val in self._tree_cache:
+                return
+        with self._prefetch_lock:
+            if itc_val in self._prefetch_inflight:
+                return
+            if len(self._prefetch_inflight) >= self._prefetch_max_inflight:
+                return
+            self._prefetch_inflight.add(itc_val)
 
         def _worker():
             try:
                 self.get_tree_points(itc_val, x, y)
             except Exception:
                 pass
+            finally:
+                with self._prefetch_lock:
+                    self._prefetch_inflight.discard(itc_val)
+
         threading.Thread(target=_worker, daemon=True).start()
 
     @_synchronized
@@ -523,8 +569,19 @@ class PointCloudManager:
         self.las_data.add_extra_dim(laspy.ExtraBytesParams(name="itc", type=np.int32))
         self.las_data.itc[:] = default_val
 
+    @_synchronized
     def get_max_itc(self) -> int:
-        """Find the maximum ITC/tree-id in the current point cloud."""
+        """Find the maximum ITC/tree-id in the current point cloud.
+
+        C11: prefer the in-memory ``_tree_index``/``_chunk_index`` (installed
+        under the lock by the background indexer) so repeat calls do not
+        re-read the sidecar JSON from disk unlocked; fall back to the sidecar
+        files and finally to an in-RAM scan.
+        """
+        if self._tree_index:
+            return max(int(k) for k in self._tree_index.keys())
+        if self._chunk_index:
+            return max(int(c.get("max_itc", 0)) for c in self._chunk_index)
         if self.las_path:
             chunk_idx_path = f"{self.las_path}.chunk_idx.json"
             if os.path.exists(chunk_idx_path):
@@ -622,7 +679,6 @@ class PointCloudManager:
     # -------------------------------------------------------------------------
     # High-Performance Deferred Commit (Streaming Chunks)
     # -------------------------------------------------------------------------
-    @_synchronized
     def commit_staged_edits(
         self,
         input_path: str,
@@ -635,229 +691,305 @@ class PointCloudManager:
         Uses raw coordinate integer bounding-box prefiltering and Matplotlib Path inside checks.
         Never loads the entire file into RAM, achieving minimal RAM footprint (<100MB)
         even for massive 200M+ point clouds.
+
+        Lock scoping (C1): the global lock is held only to snapshot the staged-edit
+        registry and to update manager state afterwards. The (potentially minutes-
+        long) compile + streaming pass runs OUTSIDE the lock so concurrent
+        synchronized calls (staged-edits table refresh, /api/get_tree, ...) stay
+        responsive. A second concurrent commit is rejected via _commit_in_progress.
+
+        Honesty (B1): edits that cannot be compiled (polygon with <3 coords, box
+        without min/max, ff3d_split without an existing segmented_las, unknown
+        type) are NOT silently dropped. They are reported in the result's
+        `skipped_edits` list ({edit_id, reason}) and kept in `staged_edits` so the
+        user can fix and re-commit them; only the edits actually applied by this
+        pass are removed from the registry.
         """
         if not os.path.exists(input_path):
             raise FileNotFoundError(f"Input point cloud not found: {input_path}")
 
-        # Snapshot the registry: staging/removal during the streaming pass must not
-        # change which edits land in this commit.
-        edits = self.get_staged_edits()
-        if not edits:
-            raise ValueError("No staged edits to commit.")
+        # C1: short critical section — snapshot the registry (staging/removal
+        # during the streaming pass must not change which edits land in this
+        # commit) and claim the single-commit slot, then release the lock.
+        with self._lock:
+            if self._commit_in_progress:
+                raise RuntimeError("A commit is already in progress; wait for it to finish before starting another.")
+            # Snapshot the registry: staging/removal during the streaming pass must not
+            # change which edits land in this commit.
+            edits = list(self.staged_edits)
+            if not edits:
+                raise ValueError("No staged edits to commit.")
+            self._commit_in_progress = True
 
-        t_start = time.time()
-        os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
-        print(f"[PointCloudManager] Committing {len(edits)} staged edits to: {output_path}...")
+        try:
+            t_start = time.time()
+            os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+            print(f"[PointCloudManager] Committing {len(edits)} staged edits to: {output_path}...")
 
-        with laspy.open(input_path) as reader:
-            src_hdr = reader.header
-            total_points = src_hdr.point_count
+            with laspy.open(input_path) as reader:
+                src_hdr = reader.header
+                total_points = src_hdr.point_count
 
-            # Determine if target header needs 'itc' added
-            orig_extra_dims = [dim.name for dim in src_hdr.point_format.extra_dimensions]
-            itc_fields = [f for f in ["itc", "treeID", "tree_id"] if f in orig_extra_dims]
-            needs_add_itc = any(e.get("action") in ("assign_itc", "mark_noise", "delete") for e in edits) and (not itc_fields)
+                # Determine if target header needs 'itc' added
+                orig_extra_dims = [dim.name for dim in src_hdr.point_format.extra_dimensions]
+                itc_fields = [f for f in ["itc", "treeID", "tree_id"] if f in orig_extra_dims]
+                needs_add_itc = any(e.get("action") in ("assign_itc", "mark_noise", "delete") for e in edits) and (not itc_fields)
 
-            out_hdr = src_hdr.copy()
+                out_hdr = src_hdr.copy()
 
-            # Strip COPC VLRs to allow standard LAS/LAZ serialization
-            if hasattr(out_hdr, "vlrs") and out_hdr.vlrs:
-                out_hdr.vlrs = [v for v in out_hdr.vlrs if getattr(v, "user_id", "") != "copc"]
+                # Strip COPC VLRs to allow standard LAS/LAZ serialization
+                if hasattr(out_hdr, "vlrs") and out_hdr.vlrs:
+                    out_hdr.vlrs = [v for v in out_hdr.vlrs if getattr(v, "user_id", "") != "copc"]
 
-            if needs_add_itc:
-                out_hdr.add_extra_dim(laspy.ExtraBytesParams(name="itc", type=np.int32))
-                itc_fields = ["itc"]
+                if needs_add_itc:
+                    out_hdr.add_extra_dim(laspy.ExtraBytesParams(name="itc", type=np.int32))
+                    itc_fields = ["itc"]
 
-            sx, sy = float(out_hdr.scales[0]), float(out_hdr.scales[1])
-            ox, oy = float(out_hdr.offsets[0]), float(out_hdr.offsets[1])
-            sz, oz = float(out_hdr.scales[2]), float(out_hdr.offsets[2])
+                sx, sy = float(out_hdr.scales[0]), float(out_hdr.scales[1])
+                ox, oy = float(out_hdr.offsets[0]), float(out_hdr.offsets[1])
+                sz, oz = float(out_hdr.scales[2]), float(out_hdr.offsets[2])
 
-            # Pre-compile spatial test structures for each staged edit
-            compiled_edits = []
-            for edit in edits:
-                etype = edit.get("type", "polygon")
-                if etype == "polygon" and "coords" in edit and len(edit["coords"]) >= 3:
-                    pts = np.array(edit["coords"])
-                    min_x, max_x = float(np.min(pts[:, 0])), float(np.max(pts[:, 0]))
-                    min_y, max_y = float(np.min(pts[:, 1])), float(np.max(pts[:, 1]))
-                    rx0 = int(np.floor((min_x - ox) / sx))
-                    rx1 = int(np.ceil((max_x - ox) / sx))
-                    ry0 = int(np.floor((min_y - oy) / sy))
-                    ry1 = int(np.ceil((max_y - oy) / sy))
-                    compiled_edits.append({
-                        "type": "polygon",
-                        "edit": edit,
-                        "rx0": rx0, "rx1": rx1,
-                        "ry0": ry0, "ry1": ry1,
-                        "path": MplPath(pts[:, :2])
-                    })
-                elif etype == "box" and "min" in edit and "max" in edit:
-                    min_b = edit["min"]
-                    max_b = edit["max"]
-                    rx0 = int(np.floor((min_b[0] - ox) / sx))
-                    rx1 = int(np.ceil((max_b[0] - ox) / sx))
-                    ry0 = int(np.floor((min_b[1] - oy) / sy))
-                    ry1 = int(np.ceil((max_b[1] - oy) / sy))
-                    rz0 = int(np.floor((min_b[2] - oz) / sz))
-                    rz1 = int(np.ceil((max_b[2] - oz) / sz))
-                    compiled_edits.append({
-                        "type": "box",
-                        "edit": edit,
-                        "rx0": rx0, "rx1": rx1,
-                        "ry0": ry0, "ry1": ry1,
-                        "rz0": rz0, "rz1": rz1,
-                    })
-                elif etype == "ff3d_split" and "segmented_las" in edit and os.path.exists(edit["segmented_las"]):
-                    from scipy.spatial import cKDTree
-                    seg_data = laspy.read(edit["segmented_las"])
-                    seg_xyz = np.column_stack([
-                        np.asarray(seg_data.x, dtype=np.float64),
-                        np.asarray(seg_data.y, dtype=np.float64),
-                        np.asarray(seg_data.z, dtype=np.float64)
-                    ])
-                    extra_names = [d.name for d in seg_data.point_format.extra_dimensions]
-                    if "ff3d_tree_id" in extra_names:
-                        seg_tree_ids = np.asarray(seg_data.ff3d_tree_id, dtype=np.int32)
-                    elif "tree_id" in extra_names:
-                        seg_tree_ids = np.asarray(seg_data.tree_id, dtype=np.int32)
-                    else:
-                        seg_tree_ids = np.zeros(len(seg_data), dtype=np.int32)
-
-                    id_mapping = edit.get("id_mapping", {})
-                    mapped_itc = np.zeros(len(seg_data), dtype=np.int32)
-                    for raw_id, target_id in id_mapping.items():
-                        mapped_itc[seg_tree_ids == int(raw_id)] = int(target_id)
-
-                    min_x, max_x = float(np.min(seg_xyz[:, 0])), float(np.max(seg_xyz[:, 0]))
-                    min_y, max_y = float(np.min(seg_xyz[:, 1])), float(np.max(seg_xyz[:, 1]))
-                    min_z, max_z = float(np.min(seg_xyz[:, 2])), float(np.max(seg_xyz[:, 2]))
-                    rx0 = int(np.floor((min_x - ox) / sx))
-                    rx1 = int(np.ceil((max_x - ox) / sx))
-                    ry0 = int(np.floor((min_y - oy) / sy))
-                    ry1 = int(np.ceil((max_y - oy) / sy))
-                    rz0 = int(np.floor((min_z - oz) / sz))
-                    rz1 = int(np.ceil((max_z - oz) / sz))
-
-                    compiled_edits.append({
-                        "type": "ff3d_split",
-                        "edit": edit,
-                        "rx0": rx0, "rx1": rx1,
-                        "ry0": ry0, "ry1": ry1,
-                        "rz0": rz0, "rz1": rz1,
-                        "kdtree": cKDTree(seg_xyz),
-                        "mapped_itc": mapped_itc,
-                        "seg_tree_ids": seg_tree_ids
-                    })
-
-            # Stream chunks from reader to writer
-            total_modified = 0
-            processed_points = 0
-            has_deletes = any(c_edit["edit"].get("action") == "delete" for c_edit in compiled_edits)
-
-            with laspy.open(output_path, mode="w", header=out_hdr) as writer:
-                for chunk in reader.chunk_iterator(chunk_size):
-                    chunk_len = len(chunk)
-
-                    if needs_add_itc:
-                        work = laspy.PackedPointRecord.zeros(chunk_len, point_format=out_hdr.point_format)
-                        for dname in chunk.point_format.dimension_names:
-                            work[dname] = chunk[dname]
-                        work["itc"] = np.zeros(chunk_len, dtype=np.int32)
-                    else:
-                        work = chunk
-
-                    # 'touched' counts each point once even when several edits overlap it;
-                    # 'keep_mask' accumulates deletions so one filtered write leaves the file.
-                    touched = np.zeros(chunk_len, dtype=bool)
-                    keep_mask = np.ones(chunk_len, dtype=bool) if has_deletes else None
-
-                    # Apply compiled edits
-                    for c_edit in compiled_edits:
-                        edit = c_edit["edit"]
-                        action = edit.get("action", "assign_itc")
-                        val = edit.get("value", 0)
-
-                        # Fast raw integer coordinate box filter (XY for polygons, +Z for boxes)
-                        bmask = (
-                            (work.X >= c_edit["rx0"]) & (work.X <= c_edit["rx1"]) &
-                            (work.Y >= c_edit["ry0"]) & (work.Y <= c_edit["ry1"])
-                        )
-                        if c_edit["type"] == "box":
-                            bmask &= (work.Z >= c_edit["rz0"]) & (work.Z <= c_edit["rz1"])
-                            matched = np.where(bmask)[0]
-                        elif c_edit["type"] == "ff3d_split":
-                            bmask &= (work.Z >= c_edit["rz0"]) & (work.Z <= c_edit["rz1"])
-                            cands = np.where(bmask)[0]
-                            if len(cands) > 0:
-                                cand_xyz = np.column_stack((work.X[cands] * sx + ox, work.Y[cands] * sy + oy, work.Z[cands] * sz + oz))
-                                dists, indices = c_edit["kdtree"].query(cand_xyz, distance_upper_bound=0.03)
-                                valid = dists < 0.03
-                                if valid.any():
-                                    cand_matched = cands[valid]
-                                    matched_seg_idx = indices[valid]
-                                    touched[cand_matched] = True
-
-                                    new_itcs = c_edit["mapped_itc"][matched_seg_idx]
-                                    for fld in itc_fields:
-                                        work[fld][cand_matched] = new_itcs
-
-                                    is_ground = (c_edit["seg_tree_ids"][matched_seg_idx] < 0) | (new_itcs == 0)
-                                    if is_ground.any() and "classification" in work.point_format.dimension_names:
-                                        work["classification"][cand_matched[is_ground]] = 2
+                # Pre-compile spatial test structures for each staged edit.
+                # B1: edits that cannot be compiled are collected into
+                # skipped_edits with a reason and stay staged - never silently
+                # dropped while reporting success.
+                compiled_edits = []
+                skipped_edits: List[Dict[str, Any]] = []
+                for edit in edits:
+                    etype = edit.get("type", "polygon")
+                    edit_id = edit.get("id")
+                    if etype == "polygon":
+                        coords = edit.get("coords")
+                        n_coords = len(coords) if hasattr(coords, "__len__") else 0
+                        if n_coords < 3:
+                            skipped_edits.append({
+                                "edit_id": edit_id,
+                                "reason": f"polygon edit needs >= 3 coords (got {n_coords})"
+                            })
                             continue
+                        pts = np.array(coords)
+                        min_x, max_x = float(np.min(pts[:, 0])), float(np.max(pts[:, 0]))
+                        min_y, max_y = float(np.min(pts[:, 1])), float(np.max(pts[:, 1]))
+                        rx0 = int(np.floor((min_x - ox) / sx))
+                        rx1 = int(np.ceil((max_x - ox) / sx))
+                        ry0 = int(np.floor((min_y - oy) / sy))
+                        ry1 = int(np.ceil((max_y - oy) / sy))
+                        compiled_edits.append({
+                            "type": "polygon",
+                            "edit": edit,
+                            "rx0": rx0, "rx1": rx1,
+                            "ry0": ry0, "ry1": ry1,
+                            "path": MplPath(pts[:, :2])
+                        })
+                    elif etype == "box":
+                        if "min" not in edit or "max" not in edit:
+                            skipped_edits.append({
+                                "edit_id": edit_id,
+                                "reason": "box edit missing 'min' or 'max' bounds"
+                            })
+                            continue
+                        min_b = edit["min"]
+                        max_b = edit["max"]
+                        rx0 = int(np.floor((min_b[0] - ox) / sx))
+                        rx1 = int(np.ceil((max_b[0] - ox) / sx))
+                        ry0 = int(np.floor((min_b[1] - oy) / sy))
+                        ry1 = int(np.ceil((max_b[1] - oy) / sy))
+                        rz0 = int(np.floor((min_b[2] - oz) / sz))
+                        rz1 = int(np.ceil((max_b[2] - oz) / sz))
+                        compiled_edits.append({
+                            "type": "box",
+                            "edit": edit,
+                            "rx0": rx0, "rx1": rx1,
+                            "ry0": ry0, "ry1": ry1,
+                            "rz0": rz0, "rz1": rz1,
+                        })
+                    elif etype == "ff3d_split":
+                        seg_path = edit.get("segmented_las")
+                        if not seg_path:
+                            skipped_edits.append({
+                                "edit_id": edit_id,
+                                "reason": "ff3d_split edit missing 'segmented_las'"
+                            })
+                            continue
+                        if not os.path.exists(seg_path):
+                            skipped_edits.append({
+                                "edit_id": edit_id,
+                                "reason": f"ff3d_split segmented_las file not found: {seg_path}"
+                            })
+                            continue
+                        from scipy.spatial import cKDTree
+                        seg_data = laspy.read(seg_path)
+                        seg_xyz = np.column_stack([
+                            np.asarray(seg_data.x, dtype=np.float64),
+                            np.asarray(seg_data.y, dtype=np.float64),
+                            np.asarray(seg_data.z, dtype=np.float64)
+                        ])
+                        extra_names = [d.name for d in seg_data.point_format.extra_dimensions]
+                        if "ff3d_tree_id" in extra_names:
+                            seg_tree_ids = np.asarray(seg_data.ff3d_tree_id, dtype=np.int32)
+                        elif "tree_id" in extra_names:
+                            seg_tree_ids = np.asarray(seg_data.tree_id, dtype=np.int32)
                         else:
-                            cands = np.where(bmask)[0]
-                            matched = cands
-                            if len(cands) > 0:
-                                cand_pts = np.column_stack((work.X[cands] * sx + ox, work.Y[cands] * sy + oy))
-                                inside = c_edit["path"].contains_points(cand_pts)
-                                matched = cands[inside]
+                            seg_tree_ids = np.zeros(len(seg_data), dtype=np.int32)
 
-                        if len(matched) == 0:
-                            continue
+                        id_mapping = edit.get("id_mapping", {})
+                        mapped_itc = np.zeros(len(seg_data), dtype=np.int32)
+                        for raw_id, target_id in id_mapping.items():
+                            mapped_itc[seg_tree_ids == int(raw_id)] = int(target_id)
 
-                        touched[matched] = True
-                        if action == "delete":
-                            keep_mask[matched] = False
-                        elif action == "assign_itc":
-                            for fld in itc_fields:
-                                work[fld][matched] = int(val)
-                        elif action == "mark_noise":
-                            for fld in itc_fields:
-                                work[fld][matched] = int(val) if val is not None else 9999
-                            work["classification"][matched] = 7
-                        elif action == "set_classification":
-                            work["classification"][matched] = int(val)
+                        min_x, max_x = float(np.min(seg_xyz[:, 0])), float(np.max(seg_xyz[:, 0]))
+                        min_y, max_y = float(np.min(seg_xyz[:, 1])), float(np.max(seg_xyz[:, 1]))
+                        min_z, max_z = float(np.min(seg_xyz[:, 2])), float(np.max(seg_xyz[:, 2]))
+                        rx0 = int(np.floor((min_x - ox) / sx))
+                        rx1 = int(np.ceil((max_x - ox) / sx))
+                        ry0 = int(np.floor((min_y - oy) / sy))
+                        ry1 = int(np.ceil((max_y - oy) / sy))
+                        rz0 = int(np.floor((min_z - oz) / sz))
+                        rz1 = int(np.ceil((max_z - oz) / sz))
 
-                    total_modified += int(touched.sum())
+                        compiled_edits.append({
+                            "type": "ff3d_split",
+                            "edit": edit,
+                            "rx0": rx0, "rx1": rx1,
+                            "ry0": ry0, "ry1": ry1,
+                            "rz0": rz0, "rz1": rz1,
+                            "kdtree": cKDTree(seg_xyz),
+                            "mapped_itc": mapped_itc,
+                            "seg_tree_ids": seg_tree_ids
+                        })
+                    else:
+                        skipped_edits.append({
+                            "edit_id": edit_id,
+                            "reason": f"unknown edit type: {etype!r}"
+                        })
 
-                    if keep_mask is not None:
-                        work = work[keep_mask]
+                # Stream chunks from reader to writer
+                total_modified = 0
+                processed_points = 0
+                has_deletes = any(c_edit["edit"].get("action") == "delete" for c_edit in compiled_edits)
 
-                    writer.write_points(work)
-                    processed_points += chunk_len
+                with laspy.open(output_path, mode="w", header=out_hdr) as writer:
+                    for chunk in reader.chunk_iterator(chunk_size):
+                        chunk_len = len(chunk)
 
-                    if progress_cb:
-                        pct = int((processed_points / total_points) * 100) if total_points > 0 else 0
-                        msg = f"Writing points: {processed_points:,} / {total_points:,} ({pct}%)"
-                        progress_cb(processed_points, total_points, msg)
+                        if needs_add_itc:
+                            work = laspy.PackedPointRecord.zeros(chunk_len, point_format=out_hdr.point_format)
+                            for dname in chunk.point_format.dimension_names:
+                                work[dname] = chunk[dname]
+                            work["itc"] = np.zeros(chunk_len, dtype=np.int32)
+                        else:
+                            work = chunk
 
-        elapsed = time.time() - t_start
-        # Edits are now part of the output file: empty the registry so a second
-        # commit does not re-apply them on top of the committed results.
-        self.staged_edits.clear()
-        self.has_unsaved_changes = False
-        print(f"[PointCloudManager] Commit finished in {elapsed:.2f}s. Points processed: {processed_points:,}. Points modified: {total_modified:,}.")
+                        # 'touched' counts each point once even when several edits overlap it;
+                        # 'keep_mask' accumulates deletions so one filtered write leaves the file.
+                        touched = np.zeros(chunk_len, dtype=bool)
+                        keep_mask = np.ones(chunk_len, dtype=bool) if has_deletes else None
 
-        return {
-            "success": True,
-            "output_path": output_path,
-            "total_points": processed_points,
-            "modified_points": total_modified,
-            "edits_count": len(edits),
-            "elapsed_seconds": elapsed,
-            "committed_edits": edits
-        }
+                        # Apply compiled edits
+                        for c_edit in compiled_edits:
+                            edit = c_edit["edit"]
+                            action = edit.get("action", "assign_itc")
+                            val = edit.get("value", 0)
+
+                            # Fast raw integer coordinate box filter (XY for polygons, +Z for boxes)
+                            bmask = (
+                                (work.X >= c_edit["rx0"]) & (work.X <= c_edit["rx1"]) &
+                                (work.Y >= c_edit["ry0"]) & (work.Y <= c_edit["ry1"])
+                            )
+                            if c_edit["type"] == "box":
+                                bmask &= (work.Z >= c_edit["rz0"]) & (work.Z <= c_edit["rz1"])
+                                matched = np.where(bmask)[0]
+                            elif c_edit["type"] == "ff3d_split":
+                                bmask &= (work.Z >= c_edit["rz0"]) & (work.Z <= c_edit["rz1"])
+                                cands = np.where(bmask)[0]
+                                if len(cands) > 0:
+                                    cand_xyz = np.column_stack((work.X[cands] * sx + ox, work.Y[cands] * sy + oy, work.Z[cands] * sz + oz))
+                                    dists, indices = c_edit["kdtree"].query(cand_xyz, distance_upper_bound=0.03)
+                                    valid = dists < 0.03
+                                    if valid.any():
+                                        cand_matched = cands[valid]
+                                        matched_seg_idx = indices[valid]
+                                        touched[cand_matched] = True
+
+                                        new_itcs = c_edit["mapped_itc"][matched_seg_idx]
+                                        for fld in itc_fields:
+                                            work[fld][cand_matched] = new_itcs
+
+                                        is_ground = (c_edit["seg_tree_ids"][matched_seg_idx] < 0) | (new_itcs == 0)
+                                        if is_ground.any() and "classification" in work.point_format.dimension_names:
+                                            work["classification"][cand_matched[is_ground]] = 2
+                                continue
+                            else:
+                                cands = np.where(bmask)[0]
+                                matched = cands
+                                if len(cands) > 0:
+                                    cand_pts = np.column_stack((work.X[cands] * sx + ox, work.Y[cands] * sy + oy))
+                                    inside = c_edit["path"].contains_points(cand_pts)
+                                    matched = cands[inside]
+
+                            if len(matched) == 0:
+                                continue
+
+                            touched[matched] = True
+                            if action == "delete":
+                                keep_mask[matched] = False
+                            elif action == "assign_itc":
+                                for fld in itc_fields:
+                                    work[fld][matched] = int(val)
+                            elif action == "mark_noise":
+                                for fld in itc_fields:
+                                    work[fld][matched] = int(val) if val is not None else 9999
+                                work["classification"][matched] = 7
+                            elif action == "set_classification":
+                                work["classification"][matched] = int(val)
+
+                        total_modified += int(touched.sum())
+
+                        if keep_mask is not None:
+                            work = work[keep_mask]
+
+                        writer.write_points(work)
+                        processed_points += chunk_len
+
+                        if progress_cb:
+                            pct = int((processed_points / total_points) * 100) if total_points > 0 else 0
+                            msg = f"Writing points: {processed_points:,} / {total_points:,} ({pct}%)"
+                            progress_cb(processed_points, total_points, msg)
+
+            elapsed = time.time() - t_start
+            # B1: only the edits this pass actually compiled and applied are
+            # part of the output file. Remove exactly those from the registry
+            # (identity-matched, so edits re-staged during the pass survive);
+            # non-compilable edits stay staged and are reported as skipped.
+            committed = [c_edit["edit"] for c_edit in compiled_edits]
+            with self._lock:
+                committed_ids = {id(e) for e in committed}
+                self.staged_edits = [e for e in self.staged_edits if id(e) not in committed_ids]
+                self.has_unsaved_changes = bool(self.staged_edits)
+
+            skipped_msg = (
+                f" Skipped {len(skipped_edits)} non-compilable edit(s) — kept staged: "
+                + ", ".join(f"{s['edit_id']} ({s['reason']})" for s in skipped_edits) + "."
+            ) if skipped_edits else ""
+            print(
+                f"[PointCloudManager] Commit finished in {elapsed:.2f}s. "
+                f"Points processed: {processed_points:,}. Points modified: {total_modified:,}."
+                f" Committed {len(committed)}/{len(edits)} edits.{skipped_msg}"
+            )
+
+            return {
+                "success": True,
+                "output_path": output_path,
+                "total_points": processed_points,
+                "modified_points": total_modified,
+                "edits_count": len(edits),
+                "elapsed_seconds": elapsed,
+                "committed_edits": committed,
+                "skipped_edits": skipped_edits
+            }
+        finally:
+            with self._lock:
+                self._commit_in_progress = False
 
     def patch_potree_octree(self, octree_dir: str, edits: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         """Apply staged edits directly to a Potree 2.0 octree in place in seconds."""
@@ -1180,6 +1312,20 @@ class PointCloudManager:
         for k in keys_to_del:
             self._tree_cache.pop(k, None)
 
+    def _tree_cache_get(self, key):
+        """LRU read: return (hit, value); a hit refreshes recency. Call under self._lock."""
+        if key in self._tree_cache:
+            self._tree_cache.move_to_end(key)
+            return True, self._tree_cache[key]
+        return False, None
+
+    def _tree_cache_put(self, key, value):
+        """D1: bounded LRU write — evict least-recently-used entries past maxsize."""
+        self._tree_cache[key] = value
+        self._tree_cache.move_to_end(key)
+        while len(self._tree_cache) > self._tree_cache_maxsize:
+            self._tree_cache.popitem(last=False)
+
     def get_edited_tree_info(self, itc_val: int) -> Optional[Dict[str, Any]]:
         """Check if an ITC has been modified by an active split or octree patch."""
         # 1. Check in-memory staged edits first (immediate feedback before or after commit)
@@ -1348,6 +1494,25 @@ class PointCloudManager:
         to prevent browser buffer exhaustion and GPU out-of-memory crashes.
         """
         if self.las_data is None and self.las_path:
+            # D1: point-count guard — refuse to escalate to a full in-RAM read
+            # for clouds above max_full_read_points (a full float64 x/y/z
+            # materialization of 200M+ points is ~3-4 GB and OOMs the process).
+            hdr_total = None
+            if self.header_info:
+                hdr_total = self.header_info.get("total_points")
+            if hdr_total is None:
+                try:
+                    with laspy.open(self.las_path) as probe:
+                        hdr_total = probe.header.point_count
+                except Exception:
+                    hdr_total = None
+            if hdr_total is not None and hdr_total > self.max_full_read_points:
+                raise ValueError(
+                    f"Refusing full in-memory read of {self.las_path}: "
+                    f"{hdr_total:,} points exceeds max_full_read_points={self.max_full_read_points:,}. "
+                    "Use per-tree/streaming queries (get_tree_points) or raise "
+                    "manager.max_full_read_points explicitly."
+                )
             self.load_las(self.las_path)
 
         if self.las_data is None:
@@ -1361,8 +1526,9 @@ class PointCloudManager:
             }
 
         cache_key = f"all_points_{max_display_points}"
-        if cache_key in self._tree_cache:
-            return self._tree_cache[cache_key]
+        hit, cached = self._tree_cache_get(cache_key)
+        if hit:
+            return cached
 
         if total_points > max_display_points and max_display_points > 0:
             step = int(np.ceil(total_points / max_display_points))
@@ -1480,7 +1646,7 @@ class PointCloudManager:
             "bbox_max": [float(hi[0]), float(hi[1]), float(hi[2])],
         }
 
-        self._tree_cache[cache_key] = res
+        self._tree_cache_put(cache_key, res)
         return res
 
     @_synchronized
@@ -1503,17 +1669,20 @@ class PointCloudManager:
         n_mode = str(neighbor_mode or "trees_only")
         cache_key = (itc_val, round(rad_val, 1), n_mode, round(g_rad_val, 1), bool(full_neighbors))
 
-        if cache_key in self._tree_cache:
-            return self._tree_cache[cache_key]
-        if rad_val == 0.0 and g_rad_val == 0.0 and itc_val in self._tree_cache:
-            return self._tree_cache[itc_val]
+        hit, cached = self._tree_cache_get(cache_key)
+        if hit:
+            return cached
+        if rad_val == 0.0 and g_rad_val == 0.0:
+            hit, cached = self._tree_cache_get(itc_val)
+            if hit:
+                return cached
 
         # Check if this tree is part of an active / committed split edit
         edited_tree = self.get_edited_tree_info(itc_val)
         if edited_tree:
             res = self._get_edited_tree_points(edited_tree, itc_val, rad_val, n_mode, g_rad_val, full_neighbors=full_neighbors)
             if res:
-                self._tree_cache[cache_key] = res
+                self._tree_cache_put(cache_key, res)
                 return res
 
         if self.las_data is None and not self.las_path:
@@ -1524,6 +1693,9 @@ class PointCloudManager:
         classification: Optional[np.ndarray] = None
         target_count = 0
         neighbor_count = 0
+        # B4: True when the index-less streaming fallback exited early (2 empty
+        # chunks) and therefore cannot prove the answer is complete.
+        truncated = False
 
         # In-memory fast path
         if self.las_data is not None:
@@ -1534,9 +1706,10 @@ class PointCloudManager:
             t_itc = np.asarray(getattr(self.las_data, itc_name))
             mask = t_itc == itc_val
             if not mask.any():
-                res = {"count": 0, "itc": itc_val, "target_count": 0, "neighbor_count": 0}
-                self._tree_cache[cache_key] = res
-                return res
+                # B4: never cache empty results — the background index (or a
+                # commit) may add this tree's points later, and a cached
+                # count:0 would silently keep answering "no points".
+                return {"count": 0, "itc": itc_val, "target_count": 0, "neighbor_count": 0, "truncated": False}
 
             target_count = int(mask.sum())
             t_x = np.asarray(self.las_data.x[mask], dtype=np.float64)
@@ -1690,9 +1863,9 @@ class PointCloudManager:
                 if self._tree_index is not None:
                     target_chunk_ids = self._tree_index.get(itc_val)
                     if not target_chunk_ids:
-                        res = {"count": 0, "itc": itc_val, "target_count": 0, "neighbor_count": 0}
-                        self._tree_cache[cache_key] = res
-                        return res
+                        # B4: exact index answer, but not cached (count: 0 must
+                        # never be cached so a later index rebuild re-queries).
+                        return {"count": 0, "itc": itc_val, "target_count": 0, "neighbor_count": 0, "truncated": False}
                     if self._chunk_index:
                         candidates = [c for c in self._chunk_index if c["chunk_idx"] in target_chunk_ids]
                     else:
@@ -1731,12 +1904,18 @@ class PointCloudManager:
                                 pass
                 else:
                     consecutive_empty = 0
-                    for chunk in reader.chunk_iterator(5_000_000):
+                    for chunk in reader.chunk_iterator(self._fallback_chunk_size):
                         c_mask = np.asarray(getattr(chunk, itc_name)) == itc_val
                         if not c_mask.any():
                             if xs:
                                 consecutive_empty += 1
                                 if consecutive_empty >= 2:
+                                    # B4: the 2-empty-chunk early exit assumes
+                                    # ITC-sorted input; without the index we
+                                    # cannot verify sortedness, so the result
+                                    # is flagged truncated instead of silently
+                                    # passing for complete.
+                                    truncated = True
                                     break
                             continue
                         consecutive_empty = 0
@@ -1759,9 +1938,9 @@ class PointCloudManager:
                                 pass
 
                 if not xs:
-                    res = {"count": 0, "itc": itc_val, "target_count": 0, "neighbor_count": 0}
-                    self._tree_cache[cache_key] = res
-                    return res
+                    # B4: full scan found nothing — exact, but still not cached
+                    # (see the in-memory count-0 path).
+                    return {"count": 0, "itc": itc_val, "target_count": 0, "neighbor_count": 0, "truncated": False}
 
                 t_x_arr = np.concatenate(xs)
                 t_y_arr = np.concatenate(ys)
@@ -1962,6 +2141,7 @@ class PointCloudManager:
             "neighbor_mode": n_mode,
             "full_neighbors": bool(full_neighbors),
             "indexing_active": getattr(self, "_is_indexing", False),
+            "truncated": truncated,
             "centroid": [float(centroid[0]), float(centroid[1]), float(centroid[2])],
             "xyz": np.ascontiguousarray(centered, dtype=np.float32),
             "rgb": np.ascontiguousarray(rgb, dtype=np.uint8) if rgb is not None else None,
@@ -1971,11 +2151,15 @@ class PointCloudManager:
             "bbox_min": [float(lo[0]), float(lo[1]), float(lo[2])],
             "bbox_max": [float(hi[0]), float(hi[1]), float(hi[2])]
         }
-        self._tree_cache[cache_key] = res
-        if rad_val == 0.0 and g_rad_val == 0.0:
-            self._tree_cache[itc_val] = res
+        # B4: a truncated (early-exit) answer is not cacheable — the next call
+        # should re-scan (and answer exactly once the background index lands).
+        if not truncated:
+            self._tree_cache_put(cache_key, res)
+            if rad_val == 0.0 and g_rad_val == 0.0:
+                self._tree_cache_put(itc_val, res)
         return res
 
+    @_synchronized
     def get_trunk_points(self, itc_value: int, with_intensity: bool = False) -> Optional[np.ndarray]:
         """Stream out the trunk (wood) points of one tree as an (N,3) array
         (or (N,4) with intensity when with_intensity).
@@ -1984,6 +2168,11 @@ class PointCloudManager:
         = wood) when present, else ASPRS classification==4 (wood). If neither label
         exists, falls back to all points of the tree. Reads the LAS in chunks, so it
         never loads the whole cloud; used by the Reconstruction tab's cylinder fit.
+
+        B2: synchronized like its neighbours — other threads swap las_path /
+        las_data / the indexes while trunk QThreads call this, and the chunk
+        lookup below is key-based (chunk_idx) so a reordered chunk index list
+        can never seek into another file's offsets.
         """
         path = self.las_path
         if not path or not os.path.exists(path):
@@ -2025,13 +2214,17 @@ class PointCloudManager:
             # Fast path: reuse the editor's tree/chunk index to seek only the
             # chunks that contain this tree (same as get_tree_points), instead of
             # scanning the whole cloud. Fall back to a full scan if no index.
+            # B2: look chunks up by their "chunk_idx" KEY (like get_tree_points)
+            # — the list order of _chunk_index is not guaranteed to match the
+            # index values, and a positional lookup would seek wrong offsets.
             def _indexed_chunks():
                 if self._tree_index is not None and self._chunk_index \
                         and itc_value in self._tree_index:
-                    for i in self._tree_index[itc_value]:
-                        c = self._chunk_index[i]
-                        reader.seek(c["point_offset"])
-                        yield reader.read_points(c["count"])
+                    target_chunk_ids = set(self._tree_index[itc_value])
+                    for c in self._chunk_index:
+                        if c.get("chunk_idx") in target_chunk_ids:
+                            reader.seek(c["point_offset"])
+                            yield reader.read_points(c["count"])
                 elif self._chunk_index:
                     for c in self._chunk_index:
                         if c.get("min_itc", 0) <= itc_value <= c.get("max_itc", 0):
